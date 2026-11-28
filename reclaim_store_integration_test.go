@@ -18,6 +18,73 @@ import (
 
 const reclaimRetry = "taskq:default:retry"
 
+func TestReclaimRedisRoutesAndValidatesCandidatesByQueue(t *testing.T) {
+	for _, phase := range []struct {
+		source, before, after string
+		retry                 bool
+		run                   func(context.Context, *redis.Client, string) error
+	}{
+		{"lease", "running", "retry_wait", false, redisstore.ReclaimLeases},
+		{"retry", "retry_wait", "pending", true, redisstore.ScheduleRetries},
+	} {
+		t.Run(phase.source, func(t *testing.T) {
+			rdb := startSubmitRedis(t)
+			ctx := context.Background()
+			seedReclaimCandidate(t, rdb, "mail-first", "mail", phase.retry, 1)
+			seedReclaimCandidate(t, rdb, "sms-task", "sms", phase.retry, 2)
+			source := "taskq:mail:" + phase.source
+			// 跨队列成员排在健康候选之后，验证校验覆盖整个批次。
+			if err := rdb.ZAdd(ctx, source, redis.Z{Member: "sms-task", Score: 2}).Err(); err != nil {
+				t.Fatal(err)
+			}
+			if !phase.retry {
+				if err := rdb.SAdd(ctx, "taskq:mail:active", "sms-task").Err(); err != nil {
+					t.Fatal(err)
+				}
+			}
+			before := claimSnapshot(t, rdb)
+			if err := phase.run(ctx, rdb, "mail"); !errors.Is(err, redisstore.ErrReclaimInconsistent) || !strings.Contains(err.Error(), "sms-task") {
+				t.Fatalf("expected inconsistency for the foreign candidate, got %v", err)
+			}
+			if !reflect.DeepEqual(before, claimSnapshot(t, rdb)) {
+				t.Fatal("queue mismatch changed Redis data")
+			}
+			if err := rdb.ZRem(ctx, source, "sms-task").Err(); err != nil {
+				t.Fatal(err)
+			}
+			if !phase.retry {
+				if err := rdb.SRem(ctx, "taskq:mail:active", "sms-task").Err(); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := phase.run(ctx, rdb, "mail"); err != nil {
+				t.Fatal(err)
+			}
+			for id, status := range map[string]string{"mail-first": phase.after, "sms-task": phase.before} {
+				if fields := submitHash(t, rdb, id); fields["status"] != status || fields["attempts"] != "1" {
+					t.Fatalf("%s: %v", id, fields)
+				}
+			}
+			if n, err := rdb.ZCard(ctx, source).Result(); err != nil || n != 0 {
+				t.Fatalf("mail source entries=%d, err=%v", n, err)
+			}
+			if ids, err := rdb.ZRange(ctx, "taskq:sms:"+phase.source, 0, -1).Result(); err != nil || !reflect.DeepEqual(ids, []string{"sms-task"}) {
+				t.Fatalf("sms source=%q, err=%v", ids, err)
+			}
+			if phase.retry {
+				if ids, err := rdb.LRange(ctx, "taskq:mail:pending", 0, -1).Result(); err != nil || !reflect.DeepEqual(ids, []string{"mail-first"}) {
+					t.Fatalf("mail pending=%q, err=%v", ids, err)
+				}
+			} else {
+				if ids, err := rdb.ZRange(ctx, "taskq:mail:retry", 0, -1).Result(); err != nil || !reflect.DeepEqual(ids, []string{"mail-first"}) {
+					t.Fatalf("mail retry=%q, err=%v", ids, err)
+				}
+			}
+			requirePending(t, rdb)
+		})
+	}
+}
+
 func TestReclaimRedisExpiredLeases(t *testing.T) {
 	rdb := startSubmitRedis(t)
 	ctx := context.Background()
@@ -48,7 +115,7 @@ func TestReclaimRedisExpiredLeases(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := redisstore.ReclaimLeases(ctx, rdb); err != nil {
+	if err := redisstore.ReclaimLeases(ctx, rdb, DefaultQueue); err != nil {
 		t.Fatal(err)
 	}
 	after, err := rdb.Time(ctx).Result()
@@ -87,19 +154,21 @@ func TestReclaimRedisExpiredLeases(t *testing.T) {
 }
 
 // 用真实 Submit、Claim 和上报建立候选，只控制源 score 来避免等待到期。
-func seedReclaimCandidate(t *testing.T, rdb *redis.Client, id string, retryPhase bool, score float64) {
+func seedReclaimCandidate(t *testing.T, rdb *redis.Client, id, queue string, retryPhase bool, score float64) {
 	t.Helper()
 	ctx := context.Background()
-	mustSubmit(t, integrationClient(t, rdb), id, "job", nil, WithSubmitMaxRetry(1))
-	if claim, err := redisstore.Claim(ctx, rdb, claimParams("old-"+id)); err != nil || claim == nil || claim.TaskID != id {
+	mustSubmit(t, integrationClient(t, rdb), id, "job", nil, WithSubmitMaxRetry(1), WithSubmitQueue(queue))
+	params := claimParams("old-" + id)
+	params.Queue = queue
+	if claim, err := redisstore.Claim(ctx, rdb, params); err != nil || claim == nil || claim.TaskID != id {
 		t.Fatalf("claim=%+v err=%v", claim, err)
 	}
-	source := claimLease
+	source := "taskq:" + queue + ":lease"
 	if retryPhase {
-		if applied, err := redisstore.ReportFailure(ctx, rdb, redisstore.FailureParams{ExpectedQueue: DefaultQueue, TaskID: id, AttemptToken: "old-" + id, ErrorMessage: "job failed"}); !applied || err != nil {
+		if applied, err := redisstore.ReportFailure(ctx, rdb, redisstore.FailureParams{ExpectedQueue: queue, TaskID: id, AttemptToken: "old-" + id, ErrorMessage: "job failed"}); !applied || err != nil {
 			t.Fatalf("failure applied=%v err=%v", applied, err)
 		}
-		source = reclaimRetry
+		source = "taskq:" + queue + ":retry"
 	}
 	if err := rdb.ZAdd(ctx, source, redis.Z{Member: id, Score: score}).Err(); err != nil {
 		t.Fatal(err)
@@ -112,7 +181,7 @@ func TestReclaimRedisInvalidBatchMakesNoWrites(t *testing.T) {
 	const bad = "taskq:meta:bad"
 	for _, phase := range []struct {
 		name, source string
-		run          func(context.Context, *redis.Client) error
+		run          func(context.Context, *redis.Client, string) error
 		retry        bool
 	}{
 		{"lease", claimLease, redisstore.ReclaimLeases, false},
@@ -153,13 +222,13 @@ func TestReclaimRedisInvalidBatchMakesNoWrites(t *testing.T) {
 					if err := rdb.FlushDB(ctx).Err(); err != nil {
 						t.Fatal(err)
 					}
-					seedReclaimCandidate(t, rdb, "good", phase.retry, 1)
-					seedReclaimCandidate(t, rdb, "bad", phase.retry, 2)
+					seedReclaimCandidate(t, rdb, "good", DefaultQueue, phase.retry, 1)
+					seedReclaimCandidate(t, rdb, "bad", DefaultQueue, phase.retry, 2)
 					if err := tc.change(); err != nil {
 						t.Fatal(err)
 					}
 					before := claimSnapshot(t, rdb)
-					err := phase.run(ctx, rdb)
+					err := phase.run(ctx, rdb, DefaultQueue)
 					if !errors.Is(err, redisstore.ErrReclaimInconsistent) {
 						t.Fatalf("expected identifiable inconsistency, got %v", err)
 					}
@@ -176,10 +245,10 @@ func TestReclaimRedisBatchLimit(t *testing.T) {
 	rdb := startSubmitRedis(t)
 	ctx := context.Background()
 	for i := range 101 {
-		seedReclaimCandidate(t, rdb, fmt.Sprintf("task-%03d", i), false, float64(i))
+		seedReclaimCandidate(t, rdb, fmt.Sprintf("task-%03d", i), DefaultQueue, false, float64(i))
 	}
 	for pass, wantLeases := range []int64{1, 0} {
-		if err := redisstore.ReclaimLeases(ctx, rdb); err != nil {
+		if err := redisstore.ReclaimLeases(ctx, rdb, DefaultQueue); err != nil {
 			t.Fatal(err)
 		}
 		leases, err := rdb.ZCard(ctx, claimLease).Result()
@@ -199,7 +268,7 @@ func TestReclaimRedisBatchLimit(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, want := range [][]string{ids[:100], ids} {
-		if err := redisstore.ScheduleRetries(ctx, rdb); err != nil {
+		if err := redisstore.ScheduleRetries(ctx, rdb, DefaultQueue); err != nil {
 			t.Fatal(err)
 		}
 		requirePending(t, rdb, want...)
@@ -228,12 +297,12 @@ func TestReclaimRedisExactTimeAndOverflow(t *testing.T) {
 				t.Fatal(err)
 			}
 			if tc.name == "lease-overflow" {
-				seedReclaimCandidate(t, rdb, "good", false, 1)
+				seedReclaimCandidate(t, rdb, "good", DefaultQueue, false, 1)
 				if err := rdb.HSet(ctx, "taskq:meta:good", "retry_delay_ms", "15000").Err(); err != nil {
 					t.Fatal(err)
 				}
 			}
-			seedReclaimCandidate(t, rdb, "task", tc.retryPhase, tc.score)
+			seedReclaimCandidate(t, rdb, "task", DefaultQueue, tc.retryPhase, tc.score)
 			before := claimSnapshot(t, rdb)
 			prefix := `local backing=redis
 local calls=0
@@ -260,7 +329,7 @@ end}
 			if err != nil {
 				t.Fatal(err)
 			}
-			count, err := rdb.Eval(ctx, prefix+string(common)+"\n"+string(body), keys, 100).Int64()
+			count, err := rdb.Eval(ctx, prefix+string(common)+"\n"+string(body), keys, 100, DefaultQueue).Int64()
 			if tc.wantError == "" && (err != nil || count != tc.count) || tc.wantError != "" && (err == nil || !strings.Contains(err.Error(), tc.wantError)) {
 				t.Fatalf("count=%d err=%v", count, err)
 			}
@@ -292,7 +361,7 @@ func TestReclaimRedisDueRetries(t *testing.T) {
 	want["status"] = "pending"
 	waiting := submitHash(t, rdb, "waiting")
 	for range 2 {
-		if err := redisstore.ScheduleRetries(ctx, rdb); err != nil {
+		if err := redisstore.ScheduleRetries(ctx, rdb, DefaultQueue); err != nil {
 			t.Fatal(err)
 		}
 	}

@@ -14,27 +14,32 @@ const reclaimRequestTimeout = 3 * time.Second
 
 func (s *server) reclaimLoop() {
 	defer close(s.reclaimDone)
-	phases := [...]func(context.Context, *redis.Client) error{
+	phases := [...]func(context.Context, *redis.Client, string) error{
 		redisstore.ReclaimLeases,
 		redisstore.ScheduleRetries,
 	}
 	for waitContext(s.reclaimCtx, s.reclaimDelay()) {
-		for _, phase := range phases {
-			ctx, cancel := context.WithTimeout(s.reclaimCtx, reclaimRequestTimeout)
-			err := phase(ctx, s.reclaimClient)
-			cancel()
-			if s.reclaimCtx.Err() != nil {
+		for _, queue := range s.queues {
+			for _, phase := range phases {
+				if s.reclaimCtx.Err() != nil {
+					return
+				}
+				ctx, cancel := context.WithTimeout(s.reclaimCtx, reclaimRequestTimeout)
+				err := phase(ctx, s.reclaimClient, queue)
+				cancel()
+				if err == nil {
+					continue
+				}
+				if s.reclaimCtx.Err() != nil {
+					return
+				}
+				if transientRedisError(err) {
+					// 结果可能已生效；跳过本队列剩余阶段，下一轮重新选择候选。
+					break
+				}
+				s.reportFatal(err)
 				return
 			}
-			if err == nil {
-				continue
-			}
-			if transientRedisError(err) {
-				// 结果可能已生效，下一轮从当前索引重新选择候选。
-				break
-			}
-			s.reportFatal(err)
-			return
 		}
 	}
 }

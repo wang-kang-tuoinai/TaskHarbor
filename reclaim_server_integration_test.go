@@ -28,11 +28,96 @@ func awaitReclaimSignal[T any](t *testing.T, ch <-chan T) T {
 	}
 }
 
+func TestReclaimServersRecoverConfiguredQueuesUntilShutdown(t *testing.T) {
+	rdb := startSubmitRedis(t)
+	c := integrationClient(t, rdb)
+	ctx := context.Background()
+	const legacyID = "legacy-default"
+	// 写入多队列支持前已领取且租约到期的记录，保留原字段和索引。
+	if _, err := rdb.TxPipelined(ctx, func(pipe redis.Pipeliner) error {
+		pipe.HSet(ctx, "taskq:meta:"+legacyID, map[string]string{
+			"task_id": legacyID, "task_type": "job", "payload": "", "queue": "default",
+			"max_retry": "1", "execution_timeout_ms": "60000", "retry_delay_ms": "30000",
+			"status": "running", "attempts": "1", "owner_id": "old-worker", "attempt_token": "old-token",
+			"created_at": "1700000000123", "last_claimed_at": "1700000000124",
+		})
+		pipe.SAdd(ctx, claimActive, legacyID)
+		pipe.ZAdd(ctx, claimLease, redis.Z{Member: legacyID, Score: 1700000030124})
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	seedReclaimCandidate(t, rdb, "mail-failed", "mail", true, 1)
+	seedReclaimCandidate(t, rdb, "sms-unserved", "sms", true, 1)
+	future := float64(time.Now().Add(time.Minute).UnixMilli())
+	seedReclaimCandidate(t, rdb, "default-after-shutdown", DefaultQueue, true, future)
+	seedReclaimCandidate(t, rdb, "mail-after-shutdown", "mail", true, future)
+
+	started := make(chan Task, 8)
+	handle := func(ctx context.Context, task *Task) error {
+		select {
+		case started <- *task:
+			return nil
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+	mixed := startClaimServer(t, rdb, handle, WithQueues(DefaultQueue, "mail"), WithReclaimInterval(2*time.Second))
+	mailOnly := startClaimServer(t, rdb, handle, WithQueues("mail"), WithReclaimInterval(2*time.Second))
+
+	awaitReportState(t, rdb, legacyID, "retry_wait")
+	if err := rdb.ZAdd(ctx, reclaimRetry, redis.Z{Member: legacyID, Score: 1}).Err(); err != nil {
+		t.Fatal(err)
+	}
+	wantQueues := map[string]string{legacyID: DefaultQueue, "mail-failed": "mail"}
+	for range 2 {
+		task := awaitReclaimSignal(t, started)
+		queue, ok := wantQueues[task.ID]
+		if !ok || task.Attempts != 2 {
+			t.Fatalf("unexpected or duplicate recovery attempt: %+v", task)
+		}
+		delete(wantQueues, task.ID)
+		awaitReportState(t, rdb, task.ID, "completed")
+		info := requireTaskSnapshot(t, c, task.ID, "completed", 2)
+		if info.Queue != queue {
+			t.Fatalf("recovered %q in queue %q, want %q", task.ID, info.Queue, queue)
+		}
+	}
+	if info := requireTaskSnapshot(t, c, legacyID, "completed", 2); info.LastError != "lease expired" || info.CreatedAt.UnixMilli() != 1700000000123 {
+		t.Fatalf("legacy task after recovery: %+v", info)
+	}
+	requireTaskSnapshot(t, c, "sms-unserved", "retry_wait", 1)
+
+	shutdownClaimServer(t, mixed)
+	if err := rdb.ZAdd(ctx, reclaimRetry, redis.Z{Member: "default-after-shutdown", Score: 1}).Err(); err != nil {
+		t.Fatal(err)
+	}
+	until := time.Now().Add(2500 * time.Millisecond)
+	if err := rdb.ZAdd(ctx, "taskq:mail:retry", redis.Z{Member: "mail-after-shutdown", Score: 1}).Err(); err != nil {
+		t.Fatal(err)
+	}
+	if task := awaitReclaimSignal(t, started); task.ID != "mail-after-shutdown" || task.Attempts != 2 {
+		t.Fatalf("unexpected execution after the mixed Server stopped: %+v", task)
+	}
+	awaitReportState(t, rdb, "mail-after-shutdown", "completed")
+	time.Sleep(time.Until(until))
+	requireTaskSnapshot(t, c, "default-after-shutdown", "retry_wait", 1)
+	requireTaskSnapshot(t, c, "sms-unserved", "retry_wait", 1)
+	requirePending(t, rdb)
+	for _, s := range []Server{mixed, mailOnly} {
+		select {
+		case err := <-s.Errors():
+			t.Fatalf("unexpected background error: %v", err)
+		default:
+		}
+	}
+}
+
 func TestReclaimServersCompeteOnCurrentRedisState(t *testing.T) {
 	rdb := startSubmitRedis(t)
 	ctx := context.Background()
 	for _, id := range []string{"renewed", "completed", "canceled"} {
-		seedReclaimCandidate(t, rdb, id, false, float64(time.Now().Add(time.Minute).UnixMilli()))
+		seedReclaimCandidate(t, rdb, id, DefaultQueue, false, float64(time.Now().Add(time.Minute).UnixMilli()))
 	}
 	if applied, err := redisstore.Renew(ctx, rdb, redisstore.RenewParams{ExpectedQueue: DefaultQueue, TaskID: "renewed", AttemptToken: "old-renewed", LeaseDurationMS: 120000}); !applied || err != nil {
 		t.Fatalf("renew applied=%v err=%v", applied, err)
@@ -50,8 +135,8 @@ func TestReclaimServersCompeteOnCurrentRedisState(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	seedReclaimCandidate(t, rdb, "expired", false, 1)
-	seedReclaimCandidate(t, rdb, "due", true, 1)
+	seedReclaimCandidate(t, rdb, "expired", DefaultQueue, false, 1)
+	seedReclaimCandidate(t, rdb, "due", DefaultQueue, true, 1)
 	entered := make(chan struct{}, 2)
 	release := make(chan struct{})
 	finished := make(chan error, 2)
@@ -186,7 +271,7 @@ func TestReclaimServerRecoversTasksAfterAnotherServerStops(t *testing.T) {
 	if applied, err := redisstore.ReportFailure(ctx, rdb, redisstore.FailureParams{ExpectedQueue: DefaultQueue, TaskID: "abandoned", AttemptToken: oldToken, ErrorMessage: "late failure"}); applied || err != nil {
 		t.Fatalf("old failure applied=%v err=%v", applied, err)
 	}
-	if err := redisstore.ReclaimLeases(ctx, rdb); err != nil {
+	if err := redisstore.ReclaimLeases(ctx, rdb, DefaultQueue); err != nil {
 		t.Fatal(err)
 	}
 	if fields := submitHash(t, rdb, "abandoned"); fields["status"] != "running" || fields["attempt_token"] != current["attempt_token"] {
@@ -207,9 +292,9 @@ func TestReclaimServerRecoversTasksAfterAnotherServerStops(t *testing.T) {
 func TestReclaimServerSecondPhaseFailureKeepsLeaseMigration(t *testing.T) {
 	rdb := startSubmitRedis(t)
 	ctx := context.Background()
-	seedReclaimCandidate(t, rdb, "expired", false, 1)
-	seedReclaimCandidate(t, rdb, "good-retry", true, 1)
-	seedReclaimCandidate(t, rdb, "bad-retry", true, 2)
+	seedReclaimCandidate(t, rdb, "expired", DefaultQueue, false, 1)
+	seedReclaimCandidate(t, rdb, "good-retry", DefaultQueue, true, 1)
+	seedReclaimCandidate(t, rdb, "bad-retry", DefaultQueue, true, 2)
 	if err := rdb.HSet(ctx, "taskq:meta:bad-retry", "owner_id", "").Err(); err != nil {
 		t.Fatal(err)
 	}
@@ -246,13 +331,13 @@ func TestReclaimServerUnknownRetryResponse(t *testing.T) {
 			admin := startSubmitRedis(t)
 			ctx := context.Background()
 			// 缓存两个脚本，使故障命中真正的调度响应。
-			if err := redisstore.ReclaimLeases(ctx, admin); err != nil {
+			if err := redisstore.ReclaimLeases(ctx, admin, DefaultQueue); err != nil {
 				t.Fatal(err)
 			}
-			if err := redisstore.ScheduleRetries(ctx, admin); err != nil {
+			if err := redisstore.ScheduleRetries(ctx, admin, DefaultQueue); err != nil {
 				t.Fatal(err)
 			}
-			seedReclaimCandidate(t, admin, "due", true, 1)
+			seedReclaimCandidate(t, admin, "due", DefaultQueue, true, 1)
 			var armed, dropped atomic.Bool
 			opts := *admin.Options()
 			opts.PoolSize = 1

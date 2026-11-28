@@ -170,9 +170,9 @@ func testServerTCPDeadline(t *testing.T, operation string) {
 			case "ReportFailure":
 				applied, err = redisstore.ReportFailure(ctx, client, redisstore.FailureParams{ExpectedQueue: DefaultQueue, TaskID: "task", AttemptToken: "token", ErrorMessage: "error"})
 			case "reclaim leases":
-				err = redisstore.ReclaimLeases(ctx, client)
+				err = redisstore.ReclaimLeases(ctx, client, DefaultQueue)
 			case "schedule retries":
-				err = redisstore.ScheduleRetries(ctx, client)
+				err = redisstore.ScheduleRetries(ctx, client, DefaultQueue)
 			}
 			elapsed := time.Since(began)
 			var networkErr net.Error
