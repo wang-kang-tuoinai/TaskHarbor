@@ -311,7 +311,7 @@ func TestCancelCompetingRedisOperations(t *testing.T) {
 			return redisstore.ReportFailure(ctx, rdb, redisstore.FailureParams{ExpectedQueue: DefaultQueue, TaskID: id, AttemptToken: token, ErrorMessage: "failure"})
 		}, "failed"},
 		{"reclaim", false, func(id, _ string) (bool, error) {
-			err := redisstore.ReclaimLeases(ctx, rdb)
+			err := redisstore.ReclaimLeases(ctx, rdb, DefaultQueue)
 			return submitHash(t, rdb, id)["status"] == "failed", err
 		}, "failed"},
 	} {

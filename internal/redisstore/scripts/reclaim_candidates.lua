@@ -1,4 +1,5 @@
 local max_exact_ms = 9007199254740991
+local expected_queue = ARGV[2]
 
 local function inconsistent(reason, task_id)
     if task_id then reason = 'task ' .. task_id .. ': ' .. reason end
@@ -35,7 +36,7 @@ local function read_candidate(id, raw_score, expected_status)
     if redis.call('TYPE', meta).ok ~= 'hash' then return nil, 'missing or invalid task hash' end
     local fields = redis.call('HMGET', meta, 'task_id', 'queue', 'status', 'attempts', 'max_retry',
         'owner_id', 'attempt_token')
-    if id == '' or fields[1] ~= id or fields[2] ~= 'default' or fields[3] ~= expected_status then
+    if id == '' or fields[1] ~= id or fields[2] ~= expected_queue or fields[3] ~= expected_status then
         return nil, 'invalid task identity, queue or status'
     end
     local attempts = unsigned_integer(fields[4], 2147483647)

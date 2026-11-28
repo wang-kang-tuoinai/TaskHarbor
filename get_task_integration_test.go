@@ -45,7 +45,7 @@ func TestGetTaskRedisLifecycle(t *testing.T) {
 	if err := rdb.ZAdd(ctx, "taskq:default:retry", redis.Z{Score: 1, Member: id}).Err(); err != nil {
 		t.Fatal(err)
 	}
-	if err := redisstore.ScheduleRetries(ctx, rdb); err != nil {
+	if err := redisstore.ScheduleRetries(ctx, rdb, DefaultQueue); err != nil {
 		t.Fatal(err)
 	}
 	requeued := requireTaskSnapshot(t, c, id, "pending", 1)
@@ -70,7 +70,7 @@ func TestGetTaskRedisLifecycle(t *testing.T) {
 		t.Fatal(err)
 	}
 	requireTaskSnapshot(t, c, expireID, "running", 1)
-	if err := redisstore.ReclaimLeases(ctx, rdb); err != nil {
+	if err := redisstore.ReclaimLeases(ctx, rdb, DefaultQueue); err != nil {
 		t.Fatal(err)
 	}
 	failed := requireTaskSnapshot(t, c, expireID, "failed", 1)
