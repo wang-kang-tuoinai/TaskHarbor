@@ -8,6 +8,7 @@ import (
 	"io"
 	"net"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -114,43 +115,60 @@ func TestReclaimServersRecoverConfiguredQueuesUntilShutdown(t *testing.T) {
 }
 
 func TestReclaimServersCompeteOnCurrentRedisState(t *testing.T) {
+	for _, queue := range []string{DefaultQueue, "mail"} {
+		t.Run(queue, func(t *testing.T) {
+			testReclaimServerCompetition(t, queue)
+		})
+	}
+}
+
+func testReclaimServerCompetition(t *testing.T, queue string) {
+	t.Helper()
 	rdb := startSubmitRedis(t)
 	ctx := context.Background()
+	prefix := "taskq:" + queue + ":"
+	leaseKey, retryKey := prefix+"lease", prefix+"retry"
 	for _, id := range []string{"renewed", "completed", "canceled"} {
-		seedReclaimCandidate(t, rdb, id, DefaultQueue, false, float64(time.Now().Add(time.Minute).UnixMilli()))
+		seedReclaimCandidate(t, rdb, id, queue, false, float64(time.Now().Add(time.Minute).UnixMilli()))
 	}
-	if applied, err := redisstore.Renew(ctx, rdb, redisstore.RenewParams{ExpectedQueue: DefaultQueue, TaskID: "renewed", AttemptToken: "old-renewed", LeaseDurationMS: 120000}); !applied || err != nil {
+	if applied, err := redisstore.Renew(ctx, rdb, redisstore.RenewParams{ExpectedQueue: queue, TaskID: "renewed", AttemptToken: "old-renewed", LeaseDurationMS: 120000}); !applied || err != nil {
 		t.Fatalf("renew applied=%v err=%v", applied, err)
 	}
-	if applied, err := redisstore.Complete(ctx, rdb, redisstore.CompleteParams{ExpectedQueue: DefaultQueue, TaskID: "completed", AttemptToken: "old-completed"}); !applied || err != nil {
+	if applied, err := redisstore.Complete(ctx, rdb, redisstore.CompleteParams{ExpectedQueue: queue, TaskID: "completed", AttemptToken: "old-completed"}); !applied || err != nil {
 		t.Fatalf("completion applied=%v err=%v", applied, err)
 	}
-	// Cancel 尚未实现，夹具只建立取消成功后的合法终态与索引关系。
+	// 夹具直接建立取消成功后的合法终态与索引关系。
 	if _, err := rdb.TxPipelined(ctx, func(pipe redis.Pipeliner) error {
-		pipe.ZRem(ctx, claimLease, "canceled")
-		pipe.SRem(ctx, claimActive, "canceled")
+		pipe.ZRem(ctx, leaseKey, "canceled")
+		pipe.SRem(ctx, prefix+"active", "canceled")
 		pipe.HDel(ctx, "taskq:meta:canceled", "owner_id", "attempt_token")
 		pipe.HSet(ctx, "taskq:meta:canceled", "status", "canceled", "finished_at", time.Now().UnixMilli())
 		return nil
 	}); err != nil {
 		t.Fatal(err)
 	}
-	seedReclaimCandidate(t, rdb, "expired", DefaultQueue, false, 1)
-	seedReclaimCandidate(t, rdb, "due", DefaultQueue, true, 1)
+	seedReclaimCandidate(t, rdb, "expired", queue, false, 1)
+	seedReclaimCandidate(t, rdb, "due", queue, true, 1)
 	entered := make(chan struct{}, 2)
 	release := make(chan struct{})
+	releaseServers := sync.OnceFunc(func() { close(release) })
+	defer releaseServers()
 	finished := make(chan error, 2)
+	opts := []Option{WithReclaimInterval(2 * time.Second)}
+	if queue != DefaultQueue {
+		opts = append(opts, WithQueues(queue))
+	}
 	for range 2 {
-		s := integrationServer(t, rdb, WithReclaimInterval(2*time.Second))
+		s := integrationServer(t, rdb, opts...)
 		s.cancelClaim() // 保留入队结果，并验证回收独立于领取生命周期。
-		firstLease := true
+		firstLease, firstRetry := true, true
 		s.reclaimClient.AddHook(observeRenewHook{process: func(next redis.ProcessHook) redis.ProcessHook {
 			return func(ctx context.Context, cmd redis.Cmder) error {
 				if cmd.Name() != "evalsha" && cmd.Name() != "eval" {
 					return next(ctx, cmd)
 				}
 				source := cmd.Args()[3].(string)
-				if firstLease && source == claimLease {
+				if firstLease && source == leaseKey {
 					firstLease = false
 					entered <- struct{}{}
 					select {
@@ -160,7 +178,8 @@ func TestReclaimServersCompeteOnCurrentRedisState(t *testing.T) {
 					}
 				}
 				err := next(ctx, cmd)
-				if source == reclaimRetry && !redis.HasErrorPrefix(err, "NOSCRIPT") {
+				if firstRetry && source == retryKey && !redis.HasErrorPrefix(err, "NOSCRIPT") {
+					firstRetry = false
 					finished <- err
 				}
 				return err
@@ -176,19 +195,21 @@ func TestReclaimServersCompeteOnCurrentRedisState(t *testing.T) {
 	for range 2 {
 		awaitReclaimSignal(t, entered)
 	}
-	close(release)
+	releaseServers()
 	for range 2 {
 		if err := awaitReclaimSignal(t, finished); err != nil {
 			t.Fatal(err)
 		}
 	}
-	requirePending(t, rdb, "due")
+	if ids, err := rdb.LRange(ctx, prefix+"pending", 0, -1).Result(); err != nil || len(ids) != 1 || ids[0] != "due" {
+		t.Fatalf("%s pending=%q err=%v, want one entry for due", queue, ids, err)
+	}
 	for id, want := range map[string]string{"renewed": "running", "completed": "completed", "canceled": "canceled", "expired": "retry_wait", "due": "pending"} {
 		if fields := submitHash(t, rdb, id); fields["status"] != want || fields["attempts"] != "1" {
 			t.Fatalf("%s: %v", id, fields)
 		}
 	}
-	if ids, err := rdb.ZRange(ctx, reclaimRetry, 0, -1).Result(); err != nil || len(ids) != 1 || ids[0] != "expired" {
+	if ids, err := rdb.ZRange(ctx, retryKey, 0, -1).Result(); err != nil || len(ids) != 1 || ids[0] != "expired" {
 		t.Fatalf("retry=%q err=%v", ids, err)
 	}
 }

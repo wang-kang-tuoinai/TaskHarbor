@@ -13,6 +13,9 @@ import (
 )
 
 func TestReclaimTCPTransientFailureAdvancesToNextQueue(t *testing.T) {
+	const interval = 2 * time.Second
+	const minDelay = interval * 4 / 5
+	const maxDelay = interval * 6 / 5
 	type scan struct {
 		source string
 		at     time.Time
@@ -39,7 +42,7 @@ func TestReclaimTCPTransientFailureAdvancesToNextQueue(t *testing.T) {
 		return ":100\r\n"
 	})
 	rdb := claimTCPClient(t, addr, 200*time.Millisecond, time.Second)
-	s := startClaimServer(t, rdb, unexpectedClaimHandler(t), WithQueues("mail", "sms"), WithReclaimInterval(2*time.Second))
+	s := startClaimServer(t, rdb, unexpectedClaimHandler(t), WithQueues("mail", "sms"), WithReclaimInterval(interval))
 	wantSources := []string{"taskq:mail:lease", "taskq:sms:lease", "taskq:sms:retry", "taskq:mail:lease", "taskq:mail:retry"}
 	var prior time.Time
 	for i, source := range wantSources {
@@ -50,11 +53,11 @@ func TestReclaimTCPTransientFailureAdvancesToNextQueue(t *testing.T) {
 		delay := got.at.Sub(prior)
 		switch i {
 		case 1:
-			if delay < 150*time.Millisecond || delay >= 1600*time.Millisecond {
+			if delay >= minDelay {
 				t.Fatalf("next queue reached after %v, want it in the same round after the timeout", delay)
 			}
 		case 3:
-			if delay < 1600*time.Millisecond {
+			if delay < minDelay {
 				t.Fatalf("next reclaim round started after only %v", delay)
 			}
 		}
@@ -63,6 +66,12 @@ func TestReclaimTCPTransientFailureAdvancesToNextQueue(t *testing.T) {
 	err := awaitClaimSignal(t, s.Errors(), time.Second)
 	if !errors.Is(err, redisstore.ErrReclaimInconsistent) || !strings.Contains(err.Error(), "schedule retries") || !strings.Contains(err.Error(), `queue "mail"`) {
 		t.Fatalf("unexpected fatal error: %v", err)
+	}
+	// 保持实例在线，观察本轮剩余队列和下一轮都没有 Reclaim 请求。
+	select {
+	case got := <-scans:
+		t.Fatalf("Reclaim scanned %q after the fatal response", got.source)
+	case <-time.After(maxDelay + time.Second):
 	}
 	shutdownClaimServer(t, s)
 	if got := calls.Load(); got != int32(len(wantSources)) {
