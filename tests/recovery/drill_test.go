@@ -58,3 +58,21 @@ func TestNetworkCoverageRequiresIsolationAndRecoveryEvidence(t *testing.T) {
 		t.Fatal("network scenario passed with only crash recovery evidence")
 	}
 }
+
+func TestSingleQueueNetworkCoverageRequiresHealthyHandlerReturn(t *testing.T) {
+	started := time.Now()
+	fault := faultControl{Scenario: "short-network", Target: "task", Started: started, Ended: started.Add(5 * time.Second)}
+	history := []event{
+		{At: started.Add(time.Second), Kind: "proxy_blocked", Worker: 0},
+		{At: started.Add(time.Second), Kind: "redis_network_error", Worker: 0},
+		{At: started.Add(time.Second), Kind: "handler_start", Worker: 1},
+		{At: fault.Ended.Add(time.Second), Kind: "handler_start", Worker: 0},
+	}
+	if err := fault.verify(history); err == nil {
+		t.Fatal("network coverage passed with only a healthy Handler start during isolation")
+	}
+	history = append(history, event{At: started.Add(2 * time.Second), Kind: "handler_return", Worker: 1})
+	if err := fault.verify(history); err != nil {
+		t.Fatalf("healthy Handler return during isolation was rejected: %v", err)
+	}
+}

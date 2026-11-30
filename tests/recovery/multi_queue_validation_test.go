@@ -46,6 +46,22 @@ func TestMultiQueueBaselineChecksPublicTaskResults(t *testing.T) {
 	}
 }
 
+func TestMultiQueueFaultsCheckPublicTaskRetryBudget(t *testing.T) {
+	manifest := []expectedTask{{ID: "task-email", Queue: "email", Result: `{"square":9}`}}
+	observed := map[string]taskObservation{"task-email": {
+		ID: "task-email", Queue: "email", Status: "completed", Attempts: 2, Result: `{"square":9}`,
+	}}
+	if err := verifyTaskResults(manifest, observed, true); err == nil {
+		t.Fatal("fault report accepted a missing GetTask retry budget")
+	}
+	task := observed["task-email"]
+	task.MaxRetry = 10
+	observed[task.ID] = task
+	if err := verifyTaskResults(manifest, observed, true); err != nil {
+		t.Fatalf("fault report rejected the configured retry budget: %v", err)
+	}
+}
+
 func TestMultiQueueBaselineRejectsResidualIndexesAndIdentity(t *testing.T) {
 	manifest := []expectedTask{{ID: "task-default", Queue: "default"}}
 	queues := []string{"default", "email", "sms"}

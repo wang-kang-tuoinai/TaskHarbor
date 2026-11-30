@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"reflect"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -17,37 +18,41 @@ import (
 type targetObservation struct {
 	RedisTimeMS int64             `json:"redis_time_ms"`
 	Fields      map[string]string `json:"fields"`
+	Active      bool              `json:"active"`
 	LeaseScore  string            `json:"lease_score,omitempty"`
 }
 
 type faultControl struct {
-	TargetQueue    string                     `json:"target_queue,omitempty"`
-	TargetWorker   int                        `json:"target_worker"`
-	OriginalStart  *event                     `json:"target_handler_start,omitempty"`
-	Takeover       *event                     `json:"takeover_handler_start,omitempty"`
-	WorkerExit     *event                     `json:"target_worker_exit,omitempty"`
-	OriginalOwner  string                     `json:"old_owner,omitempty"`
-	BeforeReplay   *targetObservation         `json:"before_old_report_delivery,omitempty"`
-	AfterReplay    *targetObservation         `json:"after_old_report_delivery,omitempty"`
-	Scenario       string                     `json:"scenario"`
-	Target         string                     `json:"target,omitempty"`
-	Token          string                     `json:"old_token,omitempty"`
-	Attempt        int                        `json:"old_attempt,omitempty"`
-	Started        time.Time                  `json:"started,omitempty"`
-	Ended          time.Time                  `json:"ended,omitempty"`
-	LeaseAtFault   string                     `json:"lease_at_fault,omitempty"`
-	Reclaimed      bool                       `json:"lease_reclaim_observed"`
-	Delayed        *heldCommand               `json:"actual_delayed_request,omitempty"`
-	Unchanged      bool                       `json:"new_result_unchanged_after_delayed_request"`
-	Observations   []targetObservation        `json:"target_observations,omitempty"`
-	FailurePaths   map[string]map[string]bool `json:"planned_failure_paths,omitempty"`
-	PlannedRetries map[string]*plannedRetry   `json:"planned_retries,omitempty"`
-	manifest       []expectedTask
+	TargetQueue          string                     `json:"target_queue,omitempty"`
+	TargetWorker         int                        `json:"target_worker"`
+	OriginalStart        *event                     `json:"target_handler_start,omitempty"`
+	Takeover             *event                     `json:"takeover_handler_start,omitempty"`
+	WorkerExit           *event                     `json:"target_worker_exit,omitempty"`
+	OriginalOwner        string                     `json:"old_owner,omitempty"`
+	BeforeReplay         *targetObservation         `json:"before_old_report_delivery,omitempty"`
+	AfterReplay          *targetObservation         `json:"after_old_report_delivery,omitempty"`
+	Scenario             string                     `json:"scenario"`
+	Target               string                     `json:"target,omitempty"`
+	Token                string                     `json:"old_token,omitempty"`
+	Attempt              int                        `json:"old_attempt,omitempty"`
+	Started              time.Time                  `json:"started,omitempty"`
+	Ended                time.Time                  `json:"ended,omitempty"`
+	LeaseAtFault         string                     `json:"lease_at_fault,omitempty"`
+	Reclaimed            bool                       `json:"lease_reclaim_observed"`
+	Delayed              *heldCommand               `json:"actual_delayed_request,omitempty"`
+	Unchanged            bool                       `json:"new_result_unchanged_after_delayed_request"`
+	Observations         []targetObservation        `json:"target_observations,omitempty"`
+	FailurePaths         map[string]map[string]bool `json:"planned_failure_paths,omitempty"`
+	PlannedRetries       map[string]*plannedRetry   `json:"planned_retries,omitempty"`
+	PlannedRetryCoverage map[string]retryCoverage   `json:"planned_retry_coverage_by_queue,omitempty"`
+	manifest             []expectedTask
 }
 
 func targetState(state snapshot, id string) targetObservation {
 	observation := targetObservation{RedisTimeMS: state.RedisTimeMS, Fields: state.Tasks[id]}
-	lease := state.Queues[observation.Fields["queue"]].Lease
+	indexes := state.Queues[observation.Fields["queue"]]
+	observation.Active = slices.Contains(indexes.Active, id)
+	lease := indexes.Lease
 	for i := 0; i < len(lease); i += 2 {
 		if lease[i] == id {
 			observation.LeaseScore = lease[i+1]
@@ -227,10 +232,6 @@ func (f *faultControl) advanceMultiQueueLongOutage(ctx context.Context, state sn
 				}
 				observed := targetState(after, f.Target)
 				f.AfterReplay = &observed
-				f.Unchanged = reflect.DeepEqual(fields, observed.Fields)
-				if !f.Unchanged {
-					return errors.New("delayed old report did not leave the newer running attempt unchanged")
-				}
 				events.record(event{Kind: "old_report_rejected", Worker: f.TargetWorker, TaskID: f.Target, Attempt: f.Attempt, Detail: held.Reply})
 			}
 		}
@@ -240,6 +241,45 @@ func (f *faultControl) advanceMultiQueueLongOutage(ctx context.Context, state sn
 		f.Ended = time.Now().UTC()
 		events.record(event{Kind: "network_restored", Worker: f.TargetWorker, TaskID: f.Target, Detail: "target path restored"})
 	}
+	return nil
+}
+
+func (f *faultControl) verifyRunningReplay(events []event) error {
+	before, after := f.BeforeReplay, f.AfterReplay
+	if !f.Reclaimed || before == nil || after == nil || f.Takeover == nil {
+		return errors.New("long outage did not prove rejection against a newer running attempt")
+	}
+	fields := before.Fields
+	takeover := *f.Takeover
+	if takeover.Kind != "handler_start" || takeover.Worker != 1 || takeover.TaskID != f.Target || takeover.Attempt <= f.Attempt ||
+		!takeover.At.After(f.Started) || !takeover.At.Before(f.Ended) || !slices.Contains(events, takeover) ||
+		fields["task_id"] != f.Target || fields["queue"] != f.TargetQueue || fields["status"] != "running" ||
+		fields["attempts"] != strconv.Itoa(takeover.Attempt) || fields["owner_id"] == "" || fields["owner_id"] == f.OriginalOwner ||
+		fields["attempt_token"] == "" || fields["attempt_token"] == f.Token {
+		return errors.New("old report was not delivered against the W1 takeover of the target task")
+	}
+	if !reflect.DeepEqual(fields, after.Fields) {
+		return errors.New("delayed old report changed the newer running task hash")
+	}
+	if !before.Active || !after.Active {
+		return errors.New("newer running attempt was not active before and after replay")
+	}
+	beforeLease, beforeErr := strconv.ParseInt(before.LeaseScore, 10, 64)
+	afterLease, afterErr := strconv.ParseInt(after.LeaseScore, 10, 64)
+	leaseMS := drillLeaseDuration.Milliseconds()
+	if beforeErr != nil || afterErr != nil || after.RedisTimeMS < before.RedisTimeMS ||
+		beforeLease <= before.RedisTimeMS || beforeLease-before.RedisTimeMS > leaseMS || afterLease <= after.RedisTimeMS {
+		return errors.New("newer running attempt lacks a valid live lease before or after replay")
+	}
+	// Renew 只会把 score 更新为续租时的 Redis 时间加配置租期。
+	renewedAt := afterLease - leaseMS
+	if afterLease != beforeLease && (afterLease < beforeLease || renewedAt < before.RedisTimeMS || renewedAt > after.RedisTimeMS) {
+		return errors.New("newer running attempt lease changed outside the expected Renew window")
+	}
+	if f.Token == "" || f.OriginalOwner == "" || f.Delayed.TaskID != f.Target || f.Delayed.Queue != f.TargetQueue || len(f.Delayed.Wire) == 0 {
+		return errors.New("long outage is missing the captured old request for the target task")
+	}
+	f.Unchanged = true
 	return nil
 }
 
@@ -284,7 +324,7 @@ func (f *faultControl) verify(events []event) error {
 			networkError = networkError || inFault && e.Kind == "redis_network_error" && e.Worker == f.TargetWorker
 			timeout = timeout || inFault && e.Kind == "redis_network_error" && e.Worker == f.TargetWorker && e.Timeout
 			resumed = resumed || e.At.After(f.Ended) && e.Kind == "handler_start" && e.Worker == f.TargetWorker
-			progress := e.Kind == "handler_start" || f.TargetQueue == "" && e.Kind == "handler_return"
+			progress := f.TargetQueue == "" && e.Kind == "handler_return" || f.TargetQueue != "" && e.Kind == "handler_start"
 			healthy = healthy || inFault && progress && e.Worker != f.TargetWorker
 		}
 		if !blocked || !networkError || !resumed || !healthy {
@@ -293,14 +333,14 @@ func (f *faultControl) verify(events []event) error {
 		if f.Scenario == "short-network" {
 			return nil
 		}
-		if !timeout || f.Delayed == nil || f.Delayed.Token != f.Token || f.Delayed.Reply != ":0\r\n" || !f.Unchanged {
+		if !timeout || f.Delayed == nil || f.Delayed.Token != f.Token || f.Delayed.Reply != ":0\r\n" {
 			return errors.New("long outage missing real timeout or actual old report rejection")
 		}
 		if f.TargetQueue != "" {
-			if !f.Reclaimed || f.Takeover == nil || f.BeforeReplay == nil || f.AfterReplay == nil {
-				return errors.New("long outage did not prove rejection against a newer running attempt")
-			}
-			return nil
+			return f.verifyRunningReplay(events)
+		}
+		if !f.Unchanged {
+			return errors.New("long outage missing unchanged completed task after old report rejection")
 		}
 	}
 	if f.Target == "" || f.Started.IsZero() || !f.Reclaimed {

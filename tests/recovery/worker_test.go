@@ -20,6 +20,7 @@ import (
 
 const workerEnvironment = "TASKHARBOR_DRILL_WORKER"
 const concurrencyPerWorker = 10
+const drillLeaseDuration = 30 * time.Second
 
 type workload struct {
 	Value int  `json:"value"`
@@ -75,7 +76,7 @@ func TestRecoveryWorker(t *testing.T) {
 			return &observedConnection{Conn: conn, emit: emit}, nil
 		},
 	})
-	options := []taskq.Option{taskq.WithConcurrency(concurrencyPerWorker), taskq.WithLeaseDuration(30 * time.Second),
+	options := []taskq.Option{taskq.WithConcurrency(concurrencyPerWorker), taskq.WithLeaseDuration(drillLeaseDuration),
 		taskq.WithRenewInterval(6 * time.Second), taskq.WithReclaimInterval(10 * time.Second)}
 	if len(config.Queues) != 0 {
 		options = append(options, taskq.WithQueues(config.Queues...))

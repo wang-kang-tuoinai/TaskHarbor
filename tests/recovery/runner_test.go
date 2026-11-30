@@ -225,8 +225,8 @@ func runDrill(t *testing.T, scenarios []string, topology drillTopology) {
 		"platform": runtime.GOOS + "/" + runtime.GOARCH, "redis_image": redisImage,
 		"tasks_per_scenario": tasksPerScenario, "workers": len(topology.WorkerQueues),
 		"concurrency_per_worker": concurrencyPerWorker, "topology": topology,
-		"lease_seconds": 30, "renew_seconds": 6, "reclaim_seconds": 10,
-		"execution_timeout_seconds": 60, "retry_delay_seconds": 15, "max_retry": 10,
+		"lease_seconds": drillLeaseDuration.Seconds(), "renew_seconds": 6, "reclaim_seconds": 10,
+		"execution_timeout_seconds": 60, "retry_delay_seconds": drillRetryDelay.Seconds(), "max_retry": drillMaxRetry,
 		"deadline_seconds": scenarioDeadline.Seconds(), "dial_timeout_seconds": 1, "read_timeout_seconds": 2,
 		"write_timeout_seconds": 2, "pool_timeout_seconds": 2, "pool_size": 32,
 		"max_retries": -1, "context_timeout_enabled": true}
@@ -386,11 +386,7 @@ func runScenario(t *testing.T, network, runID, parentDirectory, scenario string,
 			publicErr := saveJSON(filepath.Join(directory, "get-task.json"), publicTasks)
 			routes, routeErr := verifyWorkerRoutes(manifest, processes, history)
 			report.HandlerRoutes = routes
-			maxAttempts := 1
-			if scenario != multiQueueBaseline {
-				maxAttempts = 11
-			}
-			for _, err := range []error{readErr, publicErr, verifyTaskResults(manifest, publicTasks, maxAttempts),
+			for _, err := range []error{readErr, publicErr, verifyTaskResults(manifest, publicTasks, scenario != multiQueueBaseline),
 				verifyCleanQueues(manifest, topology.TaskQueues, final), routeErr} {
 				if err != nil {
 					report.Problems = append(report.Problems, err.Error())
@@ -541,8 +537,8 @@ func submitManifest(ctx context.Context, rdb *redis.Client, manifest []expectedT
 		if err != nil {
 			return err
 		}
-		options := []taskq.SubmitOption{taskq.WithSubmitMaxRetry(10), taskq.WithSubmitExecutionTimeout(60 * time.Second),
-			taskq.WithSubmitRetryDelay(15 * time.Second)}
+		options := []taskq.SubmitOption{taskq.WithSubmitMaxRetry(drillMaxRetry), taskq.WithSubmitExecutionTimeout(60 * time.Second),
+			taskq.WithSubmitRetryDelay(drillRetryDelay)}
 		if task.Queue != taskq.DefaultQueue {
 			options = append(options, taskq.WithSubmitQueue(task.Queue))
 		}
@@ -583,7 +579,7 @@ func readPublicTasks(ctx context.Context, rdb *redis.Client, manifest []expected
 			continue
 		}
 		observed[task.ID] = taskObservation{ID: info.TaskID, Queue: info.Queue, Status: info.Status,
-			Attempts: info.Attempts, Result: string(info.Result)}
+			Attempts: info.Attempts, MaxRetry: info.MaxRetry, Result: string(info.Result)}
 	}
 	return observed, errors.Join(problems...)
 }
