@@ -19,11 +19,7 @@ import (
 )
 
 const workerEnvironment = "TASKHARBOR_DRILL_WORKER"
-
-type workerConfig struct {
-	Address string `json:"address"`
-	Number  int    `json:"number"`
-}
+const concurrencyPerWorker = 10
 
 type workload struct {
 	Value int  `json:"value"`
@@ -79,8 +75,12 @@ func TestRecoveryWorker(t *testing.T) {
 			return &observedConnection{Conn: conn, emit: emit}, nil
 		},
 	})
-	server, err := taskq.NewServer(rdb, taskq.WithConcurrency(10), taskq.WithLeaseDuration(30*time.Second),
-		taskq.WithRenewInterval(6*time.Second), taskq.WithReclaimInterval(10*time.Second))
+	options := []taskq.Option{taskq.WithConcurrency(concurrencyPerWorker), taskq.WithLeaseDuration(30 * time.Second),
+		taskq.WithRenewInterval(6 * time.Second), taskq.WithReclaimInterval(10 * time.Second)}
+	if len(config.Queues) != 0 {
+		options = append(options, taskq.WithQueues(config.Queues...))
+	}
+	server, err := taskq.NewServer(rdb, options...)
 	if err != nil {
 		emit(event{Kind: "fatal", Detail: err.Error()})
 		t.Fatal(err)
