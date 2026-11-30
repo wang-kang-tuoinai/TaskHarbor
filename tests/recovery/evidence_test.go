@@ -29,6 +29,10 @@ type taskObservation struct {
 }
 
 func verifyPublicTasks(manifest []expectedTask, observed map[string]taskObservation) error {
+	return verifyTaskResults(manifest, observed, 1)
+}
+
+func verifyTaskResults(manifest []expectedTask, observed map[string]taskObservation, maxAttempts int) error {
 	var problems []error
 	for _, want := range manifest {
 		got, ok := observed[want.ID]
@@ -42,8 +46,8 @@ func verifyPublicTasks(manifest []expectedTask, observed map[string]taskObservat
 		if got.Queue != want.Queue {
 			problems = append(problems, fmt.Errorf("GetTask %s queue=%q want=%q", want.ID, got.Queue, want.Queue))
 		}
-		if got.Status != "completed" || got.Attempts != 1 {
-			problems = append(problems, fmt.Errorf("GetTask %s status=%q attempts=%d want completed/1", want.ID, got.Status, got.Attempts))
+		if got.Status != "completed" || got.Attempts < 1 || got.Attempts > maxAttempts {
+			problems = append(problems, fmt.Errorf("GetTask %s status=%q attempts=%d want completed with attempts in [1,%d]", want.ID, got.Status, got.Attempts, maxAttempts))
 		}
 		if got.Result != want.Result {
 			problems = append(problems, fmt.Errorf("GetTask %s result=%q want=%q", want.ID, got.Result, want.Result))
