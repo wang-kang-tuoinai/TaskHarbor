@@ -30,7 +30,7 @@ const tasksPerScenario = 1000
 const scenarioDeadline = 10 * time.Minute
 
 type drillTopology struct {
-	Queues       []string   `json:"observed_queues"`
+	TaskQueues   []string   `json:"task_queues"`
 	WorkerQueues [][]string `json:"worker_queues"`
 }
 
@@ -168,14 +168,19 @@ type drillReport struct {
 
 func runDrill(t *testing.T, scenarios []string, topology drillTopology) {
 	t.Helper()
-	runID := time.Now().UTC().Format("20060102t150405") + "-" + strconv.Itoa(os.Getpid())
-	directory, err := filepath.Abs(filepath.Join("..", "..", ".scratch", "recovery", runID))
+	root, err := filepath.Abs(filepath.Join("..", "..", ".scratch", "recovery"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := os.MkdirAll(directory, 0700); err != nil {
+	if err := os.MkdirAll(root, 0700); err != nil {
 		t.Fatal(err)
 	}
+	prefix := time.Now().UTC().Format("20060102t150405") + "-" + strconv.Itoa(os.Getpid()) + "-"
+	directory, err := os.MkdirTemp(root, prefix)
+	if err != nil {
+		t.Fatal(err)
+	}
+	runID := filepath.Base(directory)
 	network := "taskharbor-drill-" + runID
 	if _, err := dockerCommand("network", "create", "--label", "taskharbor.recovery="+runID, network); err != nil {
 		t.Fatal(err)
@@ -280,7 +285,7 @@ func runScenario(t *testing.T, network, runID, parentDirectory, scenario string,
 	}); err != nil {
 		t.Fatal(err)
 	}
-	manifest := buildManifest(runID, scenario, topology.Queues)
+	manifest := buildManifest(runID, scenario, topology.TaskQueues)
 	if err := saveJSON(filepath.Join(directory, "manifest.json"), manifest); err != nil {
 		t.Fatal(err)
 	}
@@ -309,7 +314,7 @@ func runScenario(t *testing.T, network, runID, parentDirectory, scenario string,
 	defer func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
-		state, err := readSnapshot(ctx, instance.client, manifest, topology.Queues...)
+		state, err := readSnapshot(ctx, instance.client, manifest, topology.TaskQueues...)
 		if err != nil {
 			report.Problems = append(report.Problems, "final snapshot: "+err.Error())
 			keepContainer = true
@@ -374,7 +379,7 @@ func runScenario(t *testing.T, network, runID, parentDirectory, scenario string,
 			routes, routeErr := verifyWorkerRoutes(manifest, processes, history)
 			report.HandlerRoutes = routes
 			for _, err := range []error{readErr, publicErr, verifyPublicTasks(manifest, publicTasks),
-				verifyCleanQueues(manifest, topology.Queues, final), routeErr} {
+				verifyCleanQueues(manifest, topology.TaskQueues, final), routeErr} {
 				if err != nil {
 					report.Problems = append(report.Problems, err.Error())
 				}
@@ -462,7 +467,7 @@ func runScenario(t *testing.T, network, runID, parentDirectory, scenario string,
 				return
 			}
 		}
-		state, err := readSnapshot(ctx, instance.client, manifest, topology.Queues...)
+		state, err := readSnapshot(ctx, instance.client, manifest, topology.TaskQueues...)
 		if err != nil {
 			report.Problems = append(report.Problems, err.Error())
 			return
