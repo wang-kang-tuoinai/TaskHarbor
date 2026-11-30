@@ -12,7 +12,7 @@ func TestAcceptanceRejectsIncompleteOrIncorrectEvidence(t *testing.T) {
 	valid := func() snapshot {
 		return snapshot{Tasks: map[string]map[string]string{
 			"run-0000": {"task_id": "run-0000", "status": "completed", "result": `{"square":9}`, "attempts": "1"},
-		}, Pending: []string{}, Active: []string{}, Lease: []string{}, Retry: []string{}}
+		}, Queues: map[string]queueIndexes{"default": {}}}
 	}
 	for _, tc := range []struct {
 		name, want string
@@ -23,8 +23,12 @@ func TestAcceptanceRejectsIncompleteOrIncorrectEvidence(t *testing.T) {
 		{"wrong-result", "result", func(s *snapshot) { s.Tasks["run-0000"]["result"] = `{"square":8}` }},
 		{"not-completed", "status", func(s *snapshot) { s.Tasks["run-0000"]["status"] = "failed" }},
 		{"identity-residue", "identity", func(s *snapshot) { s.Tasks["run-0000"]["owner_id"] = "" }},
-		{"pending-residue", "pending", func(s *snapshot) { s.Pending = []string{"run-0000"} }},
-		{"lease-residue", "lease", func(s *snapshot) { s.Lease = []string{"run-0000", "123"} }},
+		{"pending-residue", "pending", func(s *snapshot) {
+			s.Queues["default"] = queueIndexes{Pending: []string{"run-0000"}}
+		}},
+		{"lease-residue", "lease", func(s *snapshot) {
+			s.Queues["default"] = queueIndexes{Lease: []string{"run-0000", "123"}}
+		}},
 		{"exhausted", "attempts", func(s *snapshot) { s.Tasks["run-0000"]["attempts"] = "12" }},
 		{"baseline-retried", "baseline", func(s *snapshot) { s.Tasks["run-0000"]["attempts"] = "2" }},
 	} {

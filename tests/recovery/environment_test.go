@@ -17,6 +17,8 @@ import (
 // 固定本地已核验的镜像摘要，避免浮动标签使不同轮次更换 Redis。
 const redisImage = "redis@sha256:b2b95679e3b46fb51864949ed25ea976fc3a6bcc00a40a1bc00d568cb2822e50"
 
+var redisServerArgs = []string{"redis-server", "--save", "", "--appendonly", "no"}
+
 func dockerCommand(args ...string) (string, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
@@ -35,9 +37,10 @@ type dockerRedis struct {
 }
 
 func startDockerRedis(network, name string) (*dockerRedis, error) {
-	id, err := dockerCommand("run", "--pull=never", "--detach", "--name", name,
-		"--label", "taskharbor.recovery="+name, "--network", network,
-		"--publish", "127.0.0.1::6379", redisImage, "redis-server", "--save", "", "--appendonly", "no")
+	args := []string{"run", "--pull=never", "--detach", "--name", name,
+		"--label", "taskharbor.recovery=" + name, "--network", network,
+		"--publish", "127.0.0.1::6379", redisImage}
+	id, err := dockerCommand(append(args, redisServerArgs...)...)
 	if err != nil {
 		return nil, err
 	}
@@ -79,25 +82,39 @@ func startDockerRedis(network, name string) (*dockerRedis, error) {
 // EVAL_RO 将观察器限制为只读；每次结果来自一个一致的 Redis 快照。
 const snapshotSource = `
 local now = redis.call('TIME')
+local index_keys = 4 * tonumber(ARGV[1])
+local queues = {}
+for i = 1, index_keys, 4 do
+    queues[#queues + 1] = {
+        redis.call('LRANGE', KEYS[i], 0, -1), redis.call('SMEMBERS', KEYS[i+1]),
+        redis.call('ZRANGE', KEYS[i+2], 0, -1, 'WITHSCORES'),
+        redis.call('ZRANGE', KEYS[i+3], 0, -1, 'WITHSCORES')}
+end
 local tasks = {}
-for i = 5, #KEYS do
+for i = index_keys + 1, #KEYS do
     tasks[#tasks + 1] = {string.sub(KEYS[i], 12), redis.call('HGETALL', KEYS[i])}
 end
-return {now, redis.call('LRANGE', KEYS[1], 0, -1), redis.call('SMEMBERS', KEYS[2]),
-    redis.call('ZRANGE', KEYS[3], 0, -1, 'WITHSCORES'),
-    redis.call('ZRANGE', KEYS[4], 0, -1, 'WITHSCORES'), tasks}
+return {now, queues, tasks}
 `
 
-func readSnapshot(ctx context.Context, rdb *redis.Client, manifest []expectedTask) (snapshot, error) {
-	keys := []string{"taskq:default:pending", "taskq:default:active", "taskq:default:lease", "taskq:default:retry"}
+func readSnapshot(ctx context.Context, rdb *redis.Client, manifest []expectedTask, queues ...string) (snapshot, error) {
+	if len(queues) == 0 {
+		queues = []string{"default"}
+	}
+	keys := make([]string, 0, 4*len(queues)+len(manifest))
+	for _, queue := range queues {
+		for _, index := range []string{"pending", "active", "lease", "retry"} {
+			keys = append(keys, "taskq:"+queue+":"+index)
+		}
+	}
 	for _, task := range manifest {
 		keys = append(keys, "taskq:meta:"+task.ID)
 	}
-	rows, err := rdb.EvalRO(ctx, snapshotSource, keys).Slice()
+	rows, err := rdb.EvalRO(ctx, snapshotSource, keys, len(queues)).Slice()
 	if err != nil {
 		return snapshot{}, err
 	}
-	if len(rows) != 6 {
+	if len(rows) != 3 {
 		return snapshot{}, errors.New("observer snapshot has an invalid shape")
 	}
 	stringsFrom := func(value any) ([]string, error) {
@@ -129,13 +146,26 @@ func readSnapshot(ctx context.Context, rdb *redis.Client, manifest []expectedTas
 		return state, err
 	}
 	state.RedisTimeMS = seconds*1000 + microseconds/1000
-	for i, target := range []*[]string{&state.Pending, &state.Active, &state.Lease, &state.Retry} {
-		*target, err = stringsFrom(rows[i+1])
-		if err != nil {
-			return state, err
-		}
+	indexRows, ok := rows[1].([]any)
+	if !ok || len(indexRows) != len(queues) {
+		return state, errors.New("observer queue indexes have an invalid shape")
 	}
-	tasks, ok := rows[5].([]any)
+	state.Queues = make(map[string]queueIndexes, len(queues))
+	for i, queue := range queues {
+		row, ok := indexRows[i].([]any)
+		if !ok || len(row) != 4 {
+			return state, fmt.Errorf("observer %s indexes have an invalid shape", queue)
+		}
+		var indexes queueIndexes
+		for j, target := range []*[]string{&indexes.Pending, &indexes.Active, &indexes.Lease, &indexes.Retry} {
+			*target, err = stringsFrom(row[j])
+			if err != nil {
+				return state, err
+			}
+		}
+		state.Queues[queue] = indexes
+	}
+	tasks, ok := rows[2].([]any)
 	if !ok {
 		return state, errors.New("observer tasks are not an array")
 	}

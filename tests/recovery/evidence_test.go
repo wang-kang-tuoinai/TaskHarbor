@@ -6,25 +6,94 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"time"
 )
 
 type expectedTask struct {
 	ID     string `json:"id"`
+	Queue  string `json:"queue"`
 	Value  int    `json:"value"`
 	Long   bool   `json:"long"`
 	Fail   bool   `json:"fail_first_two_attempts"`
 	Result string `json:"expected_result"`
 }
 
+type taskObservation struct {
+	ID       string `json:"id"`
+	Queue    string `json:"queue"`
+	Status   string `json:"status"`
+	Attempts int    `json:"attempts"`
+	Result   string `json:"result"`
+}
+
+func verifyPublicTasks(manifest []expectedTask, observed map[string]taskObservation) error {
+	var problems []error
+	for _, want := range manifest {
+		got, ok := observed[want.ID]
+		if !ok {
+			problems = append(problems, fmt.Errorf("GetTask %s missing", want.ID))
+			continue
+		}
+		if got.ID != want.ID {
+			problems = append(problems, fmt.Errorf("GetTask %s returned ID %q", want.ID, got.ID))
+		}
+		if got.Queue != want.Queue {
+			problems = append(problems, fmt.Errorf("GetTask %s queue=%q want=%q", want.ID, got.Queue, want.Queue))
+		}
+		if got.Status != "completed" || got.Attempts != 1 {
+			problems = append(problems, fmt.Errorf("GetTask %s status=%q attempts=%d want completed/1", want.ID, got.Status, got.Attempts))
+		}
+		if got.Result != want.Result {
+			problems = append(problems, fmt.Errorf("GetTask %s result=%q want=%q", want.ID, got.Result, want.Result))
+		}
+	}
+	return errors.Join(problems...)
+}
+
 type snapshot struct {
 	RedisTimeMS int64                        `json:"redis_time_ms"`
 	Tasks       map[string]map[string]string `json:"tasks"`
-	Pending     []string                     `json:"pending"`
-	Active      []string                     `json:"active"`
-	Lease       []string                     `json:"lease_with_scores"`
-	Retry       []string                     `json:"retry_with_scores"`
+	Queues      map[string]queueIndexes      `json:"queues"`
+}
+
+type queueIndexes struct {
+	Pending []string `json:"pending"`
+	Active  []string `json:"active"`
+	Lease   []string `json:"lease_with_scores"`
+	Retry   []string `json:"retry_with_scores"`
+}
+
+func verifyCleanQueues(manifest []expectedTask, queues []string, state snapshot) error {
+	var problems []error
+	for _, queue := range queues {
+		indexes, ok := state.Queues[queue]
+		if !ok {
+			problems = append(problems, fmt.Errorf("%s indexes missing from snapshot", queue))
+			continue
+		}
+		for _, index := range []struct {
+			name    string
+			members []string
+		}{
+			{"pending", indexes.Pending}, {"active", indexes.Active},
+			{"lease", indexes.Lease}, {"retry", indexes.Retry},
+		} {
+			// 专用数据集的索引应完全清空，包括不在提交清单中的成员。
+			if len(index.members) != 0 {
+				problems = append(problems, fmt.Errorf("%s %s still contains %q", queue, index.name, index.members[0]))
+			}
+		}
+	}
+	for _, task := range manifest {
+		for _, key := range []string{"owner_id", "attempt_token"} {
+			if _, exists := state.Tasks[task.ID][key]; exists {
+				problems = append(problems, fmt.Errorf("%s identity field remains: %s", task.ID, key))
+			}
+		}
+	}
+	return errors.Join(problems...)
 }
 
 // 同一格式贯穿 Worker、代理和父进程，原始日志另外逐进程保留。
@@ -38,6 +107,59 @@ type event struct {
 	Long    bool      `json:"long,omitempty"`
 	Detail  string    `json:"detail,omitempty"`
 	Timeout bool      `json:"timeout,omitempty"`
+}
+
+type workerConfig struct {
+	Address string   `json:"address"`
+	Number  int      `json:"number"`
+	Queues  []string `json:"queues,omitempty"`
+}
+
+type workerProcess struct {
+	workerConfig
+	PID int `json:"pid"`
+}
+
+func verifyWorkerRoutes(manifest []expectedTask, workers []workerProcess, events []event) (map[int]map[string]int, error) {
+	queuesByTask := make(map[string]string, len(manifest))
+	for _, task := range manifest {
+		queuesByTask[task.ID] = task.Queue
+	}
+	byNumber := make(map[int]workerProcess, len(workers))
+	starts := make(map[int]map[string]int, len(workers))
+	for _, worker := range workers {
+		byNumber[worker.Number] = worker
+		starts[worker.Number] = make(map[string]int)
+	}
+	var problems []error
+	for _, e := range events {
+		if e.Kind != "handler_start" {
+			continue
+		}
+		worker, exists := byNumber[e.Worker]
+		if !exists || e.PID != worker.PID {
+			problems = append(problems, fmt.Errorf("no process matches worker %d PID %d for task %s", e.Worker, e.PID, e.TaskID))
+			continue
+		}
+		queue, ok := queuesByTask[e.TaskID]
+		if !ok {
+			problems = append(problems, fmt.Errorf("worker %d started task %s outside manifest", e.Worker, e.TaskID))
+			continue
+		}
+		// Handler 只暴露任务 ID；按清单关联所属队列，并由公开 GetTask 独立核对。
+		starts[e.Worker][queue]++
+		allowed := worker.Queues
+		if len(allowed) == 0 {
+			allowed = []string{"default"}
+		}
+		if !slices.Contains(allowed, queue) {
+			problems = append(problems, fmt.Errorf("worker %d not configured for %s started %s", e.Worker, queue, e.TaskID))
+		}
+	}
+	if starts[0]["default"] == 0 {
+		problems = append(problems, errors.New("worker 0 never started a default task"))
+	}
+	return starts, errors.Join(problems...)
 }
 
 func verifyConverged(manifest []expectedTask, state snapshot, scenario string) error {
@@ -70,11 +192,12 @@ func verifyConverged(manifest []expectedTask, state snapshot, scenario string) e
 			problems = append(problems, fmt.Errorf("%s failure rule skipped attempts: %d", task.ID, attempts))
 		}
 	}
+	indexes := state.Queues["default"]
 	for _, index := range []struct {
 		name    string
 		members []string
 		stride  int
-	}{{"pending", state.Pending, 1}, {"active", state.Active, 1}, {"lease", state.Lease, 2}, {"retry", state.Retry, 2}} {
+	}{{"pending", indexes.Pending, 1}, {"active", indexes.Active, 1}, {"lease", indexes.Lease, 2}, {"retry", indexes.Retry, 2}} {
 		for i := 0; i < len(index.members); i += index.stride {
 			if ids[index.members[i]] {
 				problems = append(problems, fmt.Errorf("%s remains in %s", index.members[i], index.name))

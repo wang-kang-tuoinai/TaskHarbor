@@ -26,6 +26,14 @@ import (
 	taskq "github.com/wang-kang-tuoinai/TaskHarbor"
 )
 
+const tasksPerScenario = 1000
+const scenarioDeadline = 10 * time.Minute
+
+type drillTopology struct {
+	Queues       []string   `json:"observed_queues"`
+	WorkerQueues [][]string `json:"worker_queues"`
+}
+
 type journal struct {
 	mu     sync.Mutex
 	file   *os.File
@@ -90,6 +98,7 @@ func launchWorker(ctx context.Context, config workerConfig, directory string, ev
 		stderr.Close()
 		return nil, err
 	}
+	events.record(event{Kind: "worker_launched", Worker: config.Number, PID: command.Process.Pid})
 	child := &childWorker{command: command, done: make(chan struct{}), ready: make(chan struct{})}
 	go func() {
 		defer close(child.done)
@@ -141,22 +150,23 @@ func saveJSON(path string, value any) error {
 }
 
 type drillReport struct {
-	Scenario        string         `json:"scenario"`
-	Started         time.Time      `json:"started"`
-	Finished        time.Time      `json:"finished"`
-	Confirmed       int            `json:"submit_confirmed"`
-	Completed       int            `json:"completed"`
-	Attempts        map[int]int    `json:"attempts_distribution"`
-	MaximumAttempts int            `json:"maximum_attempts"`
-	HandlerStarts   int            `json:"observed_handler_starts"`
-	Fatal           []event        `json:"unexpected_fatal_errors"`
-	Problems        []string       `json:"problems"`
-	Passed          bool           `json:"passed"`
-	Evidence        map[string]any `json:"fault_evidence"`
-	LogLimit        string         `json:"log_limit"`
+	Scenario        string                 `json:"scenario"`
+	Started         time.Time              `json:"started"`
+	Finished        time.Time              `json:"finished"`
+	Confirmed       int                    `json:"submit_confirmed"`
+	Completed       int                    `json:"completed"`
+	Attempts        map[int]int            `json:"attempts_distribution"`
+	MaximumAttempts int                    `json:"maximum_attempts"`
+	HandlerStarts   int                    `json:"observed_handler_starts"`
+	HandlerRoutes   map[int]map[string]int `json:"observed_handler_starts_by_worker_and_queue,omitempty"`
+	Fatal           []event                `json:"unexpected_fatal_errors"`
+	Problems        []string               `json:"problems"`
+	Passed          bool                   `json:"passed"`
+	Evidence        map[string]any         `json:"fault_evidence"`
+	LogLimit        string                 `json:"log_limit"`
 }
 
-func runDrill(t *testing.T, scenarios []string) {
+func runDrill(t *testing.T, scenarios []string, topology drillTopology) {
 	t.Helper()
 	runID := time.Now().UTC().Format("20060102t150405") + "-" + strconv.Itoa(os.Getpid())
 	directory, err := filepath.Abs(filepath.Join("..", "..", ".scratch", "recovery", runID))
@@ -208,26 +218,30 @@ func runDrill(t *testing.T, scenarios []string) {
 	metadata := map[string]any{"run_id": runID, "code_version": strings.TrimSpace(string(code)), "go": runtime.Version(),
 		"workspace_status": string(status), "test_file_sha256": checksums, "docker": json.RawMessage(dockerVersion),
 		"platform": runtime.GOOS + "/" + runtime.GOARCH, "redis_image": redisImage,
-		"tasks_per_scenario": 1000, "workers": 3, "concurrency_per_worker": 10,
+		"tasks_per_scenario": tasksPerScenario, "workers": len(topology.WorkerQueues),
+		"concurrency_per_worker": concurrencyPerWorker, "topology": topology,
 		"lease_seconds": 30, "renew_seconds": 6, "reclaim_seconds": 10,
 		"execution_timeout_seconds": 60, "retry_delay_seconds": 15, "max_retry": 10,
-		"deadline_seconds": 600, "dial_timeout_seconds": 1, "read_timeout_seconds": 2,
+		"deadline_seconds": scenarioDeadline.Seconds(), "dial_timeout_seconds": 1, "read_timeout_seconds": 2,
 		"write_timeout_seconds": 2, "pool_timeout_seconds": 2, "pool_size": 32,
-		"max_retries": -1, "context_timeout_enabled": true, "proxy": "test-only RESP2 TCP proxy"}
+		"max_retries": -1, "context_timeout_enabled": true}
+	if len(scenarios) != 1 || scenarios[0] != multiQueueBaseline {
+		metadata["proxy"] = "test-only RESP2 TCP proxy"
+	}
 	if err := saveJSON(filepath.Join(directory, "environment.json"), metadata); err != nil {
 		t.Fatal(err)
 	}
 	t.Logf("evidence directory %s", directory)
 	for _, scenario := range scenarios {
 		if !t.Run(scenario, func(t *testing.T) {
-			retained = runScenario(t, network, runID, directory, scenario) || retained
+			retained = runScenario(t, network, runID, directory, scenario, topology) || retained
 		}) {
 			return // 失败证据独立保留，基线失败时不继续故障演练。
 		}
 	}
 }
 
-func runScenario(t *testing.T, network, runID, parentDirectory, scenario string) (keepContainer bool) {
+func runScenario(t *testing.T, network, runID, parentDirectory, scenario string, topology drillTopology) (keepContainer bool) {
 	t.Helper()
 	directory := filepath.Join(parentDirectory, scenario)
 	if err := os.MkdirAll(directory, 0700); err != nil {
@@ -260,16 +274,13 @@ func runScenario(t *testing.T, network, runID, parentDirectory, scenario string)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := saveJSON(filepath.Join(directory, "redis.json"), map[string]string{
+	if err := saveJSON(filepath.Join(directory, "redis.json"), map[string]any{
 		"container_id": instance.id, "version": instance.version, "image": redisImage, "address": instance.address,
+		"network": network, "arguments": redisServerArgs,
 	}); err != nil {
 		t.Fatal(err)
 	}
-	manifest := make([]expectedTask, 1000)
-	for i := range manifest {
-		manifest[i] = expectedTask{ID: fmt.Sprintf("%s-%s-%04d", runID, scenario, i), Value: i + 1,
-			Long: i%10 == 0, Fail: scenario == "failures" && i%10 == 1, Result: fmt.Sprintf(`{"square":%d}`, (i+1)*(i+1))}
-	}
+	manifest := buildManifest(runID, scenario, topology.Queues)
 	if err := saveJSON(filepath.Join(directory, "manifest.json"), manifest); err != nil {
 		t.Fatal(err)
 	}
@@ -279,14 +290,18 @@ func runScenario(t *testing.T, network, runID, parentDirectory, scenario string)
 	}
 	defer file.Close()
 	events := &journal{file: file}
-	proxy, err := newProxy(instance.address, events.record)
-	if err != nil {
-		t.Fatal(err)
+	var proxy *networkProxy
+	if scenario != multiQueueBaseline {
+		proxy, err = newProxy(instance.address, events.record)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer proxy.Close()
 	}
-	defer proxy.Close()
 	processContext, cancelProcesses := context.WithCancel(context.Background())
 	defer cancelProcesses()
 	var workers []*childWorker
+	var processes []workerProcess
 	// 报告先导出快照，再强制清理进程。清理后合并已经排空的日志，避免丢失致命通知。
 	report := drillReport{Scenario: scenario, Attempts: make(map[int]int), Evidence: make(map[string]any),
 		LogLimit: "Handler logs may be lost on forced termination; attempts in Redis are authoritative."}
@@ -294,7 +309,7 @@ func runScenario(t *testing.T, network, runID, parentDirectory, scenario string)
 	defer func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
-		state, err := readSnapshot(ctx, instance.client, manifest)
+		state, err := readSnapshot(ctx, instance.client, manifest, topology.Queues...)
 		if err != nil {
 			report.Problems = append(report.Problems, "final snapshot: "+err.Error())
 			keepContainer = true
@@ -324,7 +339,11 @@ func runScenario(t *testing.T, network, runID, parentDirectory, scenario string)
 		if err := verifyWorkerDiagnostics(directory, len(workers)); err != nil {
 			report.Problems = append(report.Problems, err.Error())
 		}
-		for _, e := range events.all() {
+		if err := saveJSON(filepath.Join(directory, "processes.json"), processes); err != nil {
+			report.Problems = append(report.Problems, err.Error())
+		}
+		history := events.all()
+		for _, e := range history {
 			switch e.Kind {
 			case "handler_start":
 				report.HandlerStarts++
@@ -347,7 +366,20 @@ func runScenario(t *testing.T, network, runID, parentDirectory, scenario string)
 		if report.Confirmed != len(manifest) {
 			report.Problems = append(report.Problems, fmt.Sprintf("submit confirmation count=%d want=%d", report.Confirmed, len(manifest)))
 		}
-		if err := verifyConverged(manifest, final, scenario); err != nil {
+		if scenario == multiQueueBaseline {
+			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+			publicTasks, readErr := readPublicTasks(ctx, instance.client, manifest)
+			cancel()
+			publicErr := saveJSON(filepath.Join(directory, "get-task.json"), publicTasks)
+			routes, routeErr := verifyWorkerRoutes(manifest, processes, history)
+			report.HandlerRoutes = routes
+			for _, err := range []error{readErr, publicErr, verifyPublicTasks(manifest, publicTasks),
+				verifyCleanQueues(manifest, topology.Queues, final), routeErr} {
+				if err != nil {
+					report.Problems = append(report.Problems, err.Error())
+				}
+			}
+		} else if err := verifyConverged(manifest, final, scenario); err != nil {
 			report.Problems = append(report.Problems, err.Error())
 		}
 		if len(report.Fatal) != 0 {
@@ -369,17 +401,19 @@ func runScenario(t *testing.T, network, runID, parentDirectory, scenario string)
 			t.Logf("completed=%d confirmed=%d attempts=%v handler starts=%d", report.Completed, report.Confirmed, report.Attempts, report.HandlerStarts)
 		}
 	}()
-	for number := range 3 {
+	for number, queues := range topology.WorkerQueues {
 		address := instance.address
-		if number == 0 {
+		if number == 0 && proxy != nil {
 			address = proxy.Addr()
 		}
-		child, err := launchWorker(processContext, workerConfig{Address: address, Number: number}, directory, events)
+		config := workerConfig{Address: address, Number: number, Queues: queues}
+		child, err := launchWorker(processContext, config, directory, events)
 		if err != nil {
 			report.Problems = append(report.Problems, err.Error())
 			return
 		}
 		workers = append(workers, child)
+		processes = append(processes, workerProcess{workerConfig: config, PID: child.command.Process.Pid})
 		select {
 		case <-child.ready:
 		case <-child.done:
@@ -391,7 +425,8 @@ func runScenario(t *testing.T, network, runID, parentDirectory, scenario string)
 		}
 	}
 	report.Started = time.Now().UTC()
-	ctx, cancel := context.WithDeadline(context.Background(), report.Started.Add(10*time.Minute))
+	events.record(event{At: report.Started, Kind: "submission_started", Worker: -1})
+	ctx, cancel := context.WithDeadline(context.Background(), report.Started.Add(scenarioDeadline))
 	defer cancel()
 	submitted := make(chan error, 1)
 	go func() {
@@ -409,8 +444,11 @@ func runScenario(t *testing.T, network, runID, parentDirectory, scenario string)
 	}()
 	ticker := time.NewTicker(time.Second)
 	defer ticker.Stop()
-	fault := &faultControl{Scenario: scenario}
-	report.Evidence["fault"] = fault
+	var fault *faultControl
+	if proxy != nil {
+		fault = &faultControl{Scenario: scenario}
+		report.Evidence["fault"] = fault
+	}
 	for {
 		select {
 		case <-ctx.Done():
@@ -424,15 +462,17 @@ func runScenario(t *testing.T, network, runID, parentDirectory, scenario string)
 				return
 			}
 		}
-		state, err := readSnapshot(ctx, instance.client, manifest)
+		state, err := readSnapshot(ctx, instance.client, manifest, topology.Queues...)
 		if err != nil {
 			report.Problems = append(report.Problems, err.Error())
 			return
 		}
 		final = state
-		if err := fault.advance(ctx, state, events, workers, proxy, instance.client); err != nil {
-			report.Problems = append(report.Problems, err.Error())
-			return
+		if fault != nil {
+			if err := fault.advance(ctx, state, events, workers, proxy, instance.client); err != nil {
+				report.Problems = append(report.Problems, err.Error())
+				return
+			}
 		}
 		completed := 0
 		for _, task := range manifest {
@@ -445,12 +485,27 @@ func runScenario(t *testing.T, network, runID, parentDirectory, scenario string)
 			return
 		}
 		if completed == len(manifest) {
-			if err := fault.verify(events.all()); err != nil {
-				report.Problems = append(report.Problems, err.Error())
+			events.record(event{Kind: "all_completed_observed", Worker: -1})
+			if fault != nil {
+				if err := fault.verify(events.all()); err != nil {
+					report.Problems = append(report.Problems, err.Error())
+				}
 			}
 			return
 		}
 	}
+}
+
+func buildManifest(runID, scenario string, queues []string) []expectedTask {
+	manifest := make([]expectedTask, tasksPerScenario)
+	for i := range manifest {
+		// 长任务每十项出现一次，与三队列交错周期互质，各队列均覆盖长短任务。
+		value := i + 1
+		manifest[i] = expectedTask{ID: fmt.Sprintf("%s-%s-%04d", runID, scenario, i), Queue: queues[i%len(queues)],
+			Value: value, Long: i%10 == 0, Fail: scenario == "failures" && i%10 == 1,
+			Result: fmt.Sprintf(`{"square":%d}`, value*value)}
+	}
+	return manifest
 }
 
 func submitManifest(ctx context.Context, rdb *redis.Client, manifest []expectedTask, events *journal) error {
@@ -463,9 +518,13 @@ func submitManifest(ctx context.Context, rdb *redis.Client, manifest []expectedT
 		if err != nil {
 			return err
 		}
+		options := []taskq.SubmitOption{taskq.WithSubmitMaxRetry(10), taskq.WithSubmitExecutionTimeout(60 * time.Second),
+			taskq.WithSubmitRetryDelay(15 * time.Second)}
+		if task.Queue != taskq.DefaultQueue {
+			options = append(options, taskq.WithSubmitQueue(task.Queue))
+		}
 		for {
-			_, err := client.Submit(ctx, task.ID, "drill", payload, taskq.WithSubmitMaxRetry(10),
-				taskq.WithSubmitExecutionTimeout(60*time.Second), taskq.WithSubmitRetryDelay(15*time.Second))
+			_, err := client.Submit(ctx, task.ID, "drill", payload, options...)
 			if err == nil {
 				events.record(event{Kind: "submit_confirmed", Worker: -1, TaskID: task.ID})
 				break
@@ -482,4 +541,26 @@ func submitManifest(ctx context.Context, rdb *redis.Client, manifest []expectedT
 		}
 	}
 	return nil
+}
+
+func readPublicTasks(ctx context.Context, rdb *redis.Client, manifest []expectedTask) (map[string]taskObservation, error) {
+	client, err := taskq.NewClient(rdb)
+	if err != nil {
+		return nil, err
+	}
+	observed := make(map[string]taskObservation, len(manifest))
+	var problems []error
+	for _, task := range manifest {
+		info, err := client.GetTask(ctx, task.ID)
+		if err != nil {
+			problems = append(problems, err)
+			if ctx.Err() != nil {
+				break
+			}
+			continue
+		}
+		observed[task.ID] = taskObservation{ID: info.TaskID, Queue: info.Queue, Status: info.Status,
+			Attempts: info.Attempts, Result: string(info.Result)}
+	}
+	return observed, errors.Join(problems...)
 }

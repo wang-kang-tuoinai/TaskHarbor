@@ -9,7 +9,19 @@ import (
 )
 
 func TestMultiProcessRecovery(t *testing.T) {
-	runDrill(t, []string{"baseline", "worker-crash", "short-network", "long-network", "failures"})
+	runDrill(t, []string{"baseline", "worker-crash", "short-network", "long-network", "failures"},
+		drillTopology{Queues: []string{"default"}, WorkerQueues: make([][]string, 3)})
+}
+
+const multiQueueBaseline = "multi-queue-baseline"
+
+var threeQueueTopology = drillTopology{
+	Queues:       []string{"default", "email", "sms"},
+	WorkerQueues: [][]string{nil, {"default", "email"}, {"email", "sms"}, {"sms", "default"}},
+}
+
+func TestMultiQueueRecoveryBaseline(t *testing.T) {
+	runDrill(t, []string{multiQueueBaseline}, threeQueueTopology)
 }
 
 func TestPlannedFailureCoverageNeedsRetryAndCompletionEvidence(t *testing.T) {

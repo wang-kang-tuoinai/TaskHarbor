@@ -37,9 +37,10 @@ type faultControl struct {
 
 func targetState(state snapshot, id string) targetObservation {
 	observation := targetObservation{RedisTimeMS: state.RedisTimeMS, Fields: state.Tasks[id]}
-	for i := 0; i < len(state.Lease); i += 2 {
-		if state.Lease[i] == id {
-			observation.LeaseScore = state.Lease[i+1]
+	lease := state.Queues["default"].Lease
+	for i := 0; i < len(lease); i += 2 {
+		if lease[i] == id {
+			observation.LeaseScore = lease[i+1]
 			break
 		}
 	}
