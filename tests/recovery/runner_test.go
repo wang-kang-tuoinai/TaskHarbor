@@ -64,6 +64,8 @@ type childWorker struct {
 	done     chan struct{}
 	ready    chan struct{}
 	stopping atomic.Bool
+	stdin    io.WriteCloser
+	waitErr  error
 }
 
 func launchWorker(ctx context.Context, config workerConfig, directory string, events *journal) (*childWorker, error) {
@@ -87,19 +89,33 @@ func launchWorker(ctx context.Context, config workerConfig, directory string, ev
 	command := exec.CommandContext(ctx, binary, "-test.run=^TestRecoveryWorker$", "-test.timeout=12m")
 	command.Env = append(os.Environ(), workerEnvironment+"="+string(encoded))
 	command.Stderr = stderr
+	child := &childWorker{command: command, done: make(chan struct{}), ready: make(chan struct{})}
+	if config.StartBufferLimit > 0 {
+		child.stdin, err = command.StdinPipe()
+		if err != nil {
+			stdout.Close()
+			stderr.Close()
+			return nil, err
+		}
+	}
 	pipe, err := command.StdoutPipe()
 	if err != nil {
+		if child.stdin != nil {
+			child.stdin.Close()
+		}
 		stdout.Close()
 		stderr.Close()
 		return nil, err
 	}
 	if err := command.Start(); err != nil {
+		if child.stdin != nil {
+			child.stdin.Close()
+		}
 		stdout.Close()
 		stderr.Close()
 		return nil, err
 	}
 	events.record(event{Kind: "worker_launched", Worker: config.Number, PID: command.Process.Pid})
-	child := &childWorker{command: command, done: make(chan struct{}), ready: make(chan struct{})}
 	go func() {
 		defer close(child.done)
 		defer stdout.Close()
@@ -107,6 +123,9 @@ func launchWorker(ctx context.Context, config workerConfig, directory string, ev
 		scanner := bufio.NewScanner(io.TeeReader(pipe, stdout))
 		scanner.Buffer(make([]byte, 4096), 1<<20)
 		for scanner.Scan() {
+			if config.StartBufferLimit > 0 && child.stopping.Load() && scanner.Text() == "PASS" {
+				continue
+			}
 			var e event
 			if err := json.Unmarshal(scanner.Bytes(), &e); err != nil {
 				events.record(event{Kind: "fatal", Worker: config.Number, Detail: "invalid worker event: " + scanner.Text()})
@@ -121,6 +140,7 @@ func launchWorker(ctx context.Context, config workerConfig, directory string, ev
 			events.record(event{Kind: "fatal", Worker: config.Number, Detail: "worker log read: " + err.Error()})
 		}
 		err := command.Wait()
+		child.waitErr = err
 		kind := "worker_exit"
 		if !child.stopping.Load() {
 			kind = "unexpected_worker_exit"
@@ -258,7 +278,7 @@ func runScenario(t *testing.T, network, runID, parentDirectory, scenario string,
 	if err := os.MkdirAll(directory, 0700); err != nil {
 		t.Fatal(err)
 	}
-	instance, err := startDockerRedis(network, "taskharbor-"+runID+"-"+scenario)
+	instance, err := startDockerRedis(network, "taskharbor-"+runID+"-"+scenario, redisServerArgs)
 	if instance != nil {
 		defer func() {
 			logs, logErr := dockerCommand("logs", instance.id)

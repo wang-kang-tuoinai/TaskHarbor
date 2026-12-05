@@ -45,11 +45,11 @@ func drillRedisOptions(address string) *redis.Options {
 		Protocol: 2, DisableIdentity: true, DialTimeout: time.Second, ReadTimeout: 3 * time.Second, WriteTimeout: 3 * time.Second}
 }
 
-func startDockerRedis(network, name string) (*dockerRedis, error) {
+func startDockerRedis(network, name string, serverArgs []string) (*dockerRedis, error) {
 	args := []string{"run", "--pull=never", "--detach", "--name", name,
 		"--label", "taskharbor.recovery=" + name, "--network", network,
 		"--publish", "127.0.0.1::6379", redisImage}
-	id, err := dockerCommand(append(args, redisServerArgs...)...)
+	id, err := dockerCommand(append(args, serverArgs...)...)
 	if err != nil {
 		return nil, err
 	}

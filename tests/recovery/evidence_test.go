@@ -136,9 +136,10 @@ type event struct {
 }
 
 type workerConfig struct {
-	Address string   `json:"address"`
-	Number  int      `json:"number"`
-	Queues  []string `json:"queues,omitempty"`
+	Address          string   `json:"address"`
+	Number           int      `json:"number"`
+	Queues           []string `json:"queues,omitempty"`
+	StartBufferLimit int      `json:"start_buffer_limit,omitempty"`
 }
 
 type workerProcess struct {
