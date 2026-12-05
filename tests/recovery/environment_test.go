@@ -36,6 +36,11 @@ type dockerRedis struct {
 	version string
 }
 
+func drillRedisOptions(address string) *redis.Options {
+	return &redis.Options{Addr: address, MaxRetries: -1, ContextTimeoutEnabled: true,
+		Protocol: 2, DisableIdentity: true, DialTimeout: time.Second, ReadTimeout: 3 * time.Second, WriteTimeout: 3 * time.Second}
+}
+
 func startDockerRedis(network, name string) (*dockerRedis, error) {
 	args := []string{"run", "--pull=never", "--detach", "--name", name,
 		"--label", "taskharbor.recovery=" + name, "--network", network,
@@ -50,8 +55,7 @@ func startDockerRedis(network, name string) (*dockerRedis, error) {
 		return instance, err
 	}
 	instance.address = port
-	instance.client = redis.NewClient(&redis.Options{Addr: port, MaxRetries: -1, ContextTimeoutEnabled: true,
-		Protocol: 2, DisableIdentity: true, DialTimeout: time.Second, ReadTimeout: 3 * time.Second, WriteTimeout: 3 * time.Second})
+	instance.client = redis.NewClient(drillRedisOptions(port))
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	for {
