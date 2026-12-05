@@ -37,10 +37,6 @@ func verifyPublicTasks(manifest []expectedTask, observed map[string]taskObservat
 }
 
 func verifyTaskResults(manifest []expectedTask, observed map[string]taskObservation, faultScenario bool) error {
-	maxAttempts := 1
-	if faultScenario {
-		maxAttempts = drillMaxRetry + 1
-	}
 	var problems []error
 	for _, want := range manifest {
 		got, ok := observed[want.ID]
@@ -48,21 +44,36 @@ func verifyTaskResults(manifest []expectedTask, observed map[string]taskObservat
 			problems = append(problems, fmt.Errorf("GetTask %s missing", want.ID))
 			continue
 		}
-		if got.ID != want.ID {
-			problems = append(problems, fmt.Errorf("GetTask %s returned ID %q", want.ID, got.ID))
-		}
-		if got.Queue != want.Queue {
-			problems = append(problems, fmt.Errorf("GetTask %s queue=%q want=%q", want.ID, got.Queue, want.Queue))
-		}
-		if got.Status != "completed" || got.Attempts < 1 || got.Attempts > maxAttempts {
-			problems = append(problems, fmt.Errorf("GetTask %s status=%q attempts=%d want completed with attempts in [1,%d]", want.ID, got.Status, got.Attempts, maxAttempts))
-		}
-		if faultScenario && got.MaxRetry != drillMaxRetry {
-			problems = append(problems, fmt.Errorf("GetTask %s max_retry=%d want=%d", want.ID, got.MaxRetry, drillMaxRetry))
-		}
-		if got.Result != want.Result {
-			problems = append(problems, fmt.Errorf("GetTask %s result=%q want=%q", want.ID, got.Result, want.Result))
-		}
+		problems = append(problems, verifyTaskResult(want, got, faultScenario))
+	}
+	return errors.Join(problems...)
+}
+
+func verifyTaskIdentity(want expectedTask, got taskObservation) error {
+	var problems []error
+	if got.ID != want.ID {
+		problems = append(problems, fmt.Errorf("GetTask %s returned ID %q", want.ID, got.ID))
+	}
+	if got.Queue != want.Queue {
+		problems = append(problems, fmt.Errorf("GetTask %s queue=%q want=%q", want.ID, got.Queue, want.Queue))
+	}
+	return errors.Join(problems...)
+}
+
+func verifyTaskResult(want expectedTask, got taskObservation, faultScenario bool) error {
+	maxAttempts := 1
+	if faultScenario {
+		maxAttempts = drillMaxRetry + 1
+	}
+	problems := []error{verifyTaskIdentity(want, got)}
+	if got.Status != "completed" || got.Attempts < 1 || got.Attempts > maxAttempts {
+		problems = append(problems, fmt.Errorf("GetTask %s status=%q attempts=%d want completed with attempts in [1,%d]", want.ID, got.Status, got.Attempts, maxAttempts))
+	}
+	if faultScenario && got.MaxRetry != drillMaxRetry {
+		problems = append(problems, fmt.Errorf("GetTask %s max_retry=%d want=%d", want.ID, got.MaxRetry, drillMaxRetry))
+	}
+	if got.Result != want.Result {
+		problems = append(problems, fmt.Errorf("GetTask %s result=%q want=%q", want.ID, got.Result, want.Result))
 	}
 	return errors.Join(problems...)
 }

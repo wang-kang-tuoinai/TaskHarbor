@@ -22,6 +22,10 @@ var redisServerArgs = []string{"redis-server", "--save", "", "--appendonly", "no
 func dockerCommand(args ...string) (string, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
+	return dockerCommandContext(ctx, args...)
+}
+
+func dockerCommandContext(ctx context.Context, args ...string) (string, error) {
 	output, err := exec.CommandContext(ctx, "docker", args...).CombinedOutput()
 	if err != nil {
 		return string(output), fmt.Errorf("docker %s: %w: %s", strings.Join(args, " "), err, output)
@@ -34,6 +38,11 @@ type dockerRedis struct {
 	client  *redis.Client
 	address string
 	version string
+}
+
+func drillRedisOptions(address string) *redis.Options {
+	return &redis.Options{Addr: address, MaxRetries: -1, ContextTimeoutEnabled: true,
+		Protocol: 2, DisableIdentity: true, DialTimeout: time.Second, ReadTimeout: 3 * time.Second, WriteTimeout: 3 * time.Second}
 }
 
 func startDockerRedis(network, name string) (*dockerRedis, error) {
@@ -50,8 +59,7 @@ func startDockerRedis(network, name string) (*dockerRedis, error) {
 		return instance, err
 	}
 	instance.address = port
-	instance.client = redis.NewClient(&redis.Options{Addr: port, MaxRetries: -1, ContextTimeoutEnabled: true,
-		Protocol: 2, DisableIdentity: true, DialTimeout: time.Second, ReadTimeout: 3 * time.Second, WriteTimeout: 3 * time.Second})
+	instance.client = redis.NewClient(drillRedisOptions(port))
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	for {

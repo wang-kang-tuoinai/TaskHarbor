@@ -230,7 +230,9 @@ func runDrill(t *testing.T, scenarios []string, topology drillTopology) {
 		"deadline_seconds": scenarioDeadline.Seconds(), "dial_timeout_seconds": 1, "read_timeout_seconds": 2,
 		"write_timeout_seconds": 2, "pool_timeout_seconds": 2, "pool_size": 32,
 		"max_retries": -1, "context_timeout_enabled": true}
-	if len(scenarios) != 1 || scenarios[0] != multiQueueBaseline {
+	if len(scenarios) == 1 && scenarios[0] == redisRestartScenario {
+		metadata["submit_window"] = "single public Submit client with a RESP2 socket write observer"
+	} else if len(scenarios) != 1 || scenarios[0] != multiQueueBaseline {
 		metadata["proxy"] = "test-only RESP2 TCP proxy"
 	}
 	if err := saveJSON(filepath.Join(directory, "environment.json"), metadata); err != nil {
@@ -239,6 +241,10 @@ func runDrill(t *testing.T, scenarios []string, topology drillTopology) {
 	t.Logf("evidence directory %s", directory)
 	for _, scenario := range scenarios {
 		if !t.Run(scenario, func(t *testing.T) {
+			if scenario == redisRestartScenario {
+				runRedisRestart(t, network, runID, directory, topology)
+				return
+			}
 			retained = runScenario(t, network, runID, directory, scenario, topology) || retained
 		}) && len(topology.TaskQueues) == 1 {
 			return // 失败证据独立保留，基线失败时不继续故障演练。
@@ -533,14 +539,9 @@ func submitManifest(ctx context.Context, rdb *redis.Client, manifest []expectedT
 		return err
 	}
 	for _, task := range manifest {
-		payload, err := json.Marshal(workload{Value: task.Value, Long: task.Long, Fail: task.Fail})
+		payload, options, err := drillSubmitParameters(task)
 		if err != nil {
 			return err
-		}
-		options := []taskq.SubmitOption{taskq.WithSubmitMaxRetry(drillMaxRetry), taskq.WithSubmitExecutionTimeout(60 * time.Second),
-			taskq.WithSubmitRetryDelay(drillRetryDelay)}
-		if task.Queue != taskq.DefaultQueue {
-			options = append(options, taskq.WithSubmitQueue(task.Queue))
 		}
 		for {
 			_, err := client.Submit(ctx, task.ID, "drill", payload, options...)
@@ -560,6 +561,24 @@ func submitManifest(ctx context.Context, rdb *redis.Client, manifest []expectedT
 		}
 	}
 	return nil
+}
+
+func drillSubmitParameters(task expectedTask) ([]byte, []taskq.SubmitOption, error) {
+	payload, err := json.Marshal(workload{Value: task.Value, Long: task.Long, Fail: task.Fail})
+	options := []taskq.SubmitOption{taskq.WithSubmitMaxRetry(drillMaxRetry), taskq.WithSubmitExecutionTimeout(60 * time.Second),
+		taskq.WithSubmitRetryDelay(drillRetryDelay)}
+	if task.Queue != taskq.DefaultQueue {
+		options = append(options, taskq.WithSubmitQueue(task.Queue))
+	}
+	return payload, options, err
+}
+
+func submitDrillTask(ctx context.Context, client *taskq.Client, task expectedTask) (*taskq.SubmitResult, error) {
+	payload, options, err := drillSubmitParameters(task)
+	if err != nil {
+		return nil, err
+	}
+	return client.Submit(ctx, task.ID, "drill", payload, options...)
 }
 
 func readPublicTasks(ctx context.Context, rdb *redis.Client, manifest []expectedTask) (map[string]taskObservation, error) {
