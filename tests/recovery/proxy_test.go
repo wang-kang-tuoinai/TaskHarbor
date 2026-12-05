@@ -119,7 +119,7 @@ func TestProxyDelaysAnActualWorkerReportUntilExplicitDelivery(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer proxy.Close()
-	proxy.ArmLongOutage("target")
+	proxy.ArmLongOutage("target", nil)
 	conn, err := net.Dial("tcp", proxy.Addr())
 	if err != nil {
 		t.Fatal(err)

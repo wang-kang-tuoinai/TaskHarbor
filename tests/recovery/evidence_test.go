@@ -11,6 +11,9 @@ import (
 	"time"
 )
 
+const drillMaxRetry = 10
+const drillRetryDelay = 15 * time.Second
+
 type expectedTask struct {
 	ID     string `json:"id"`
 	Queue  string `json:"queue"`
@@ -25,10 +28,19 @@ type taskObservation struct {
 	Queue    string `json:"queue"`
 	Status   string `json:"status"`
 	Attempts int    `json:"attempts"`
+	MaxRetry int    `json:"max_retry"`
 	Result   string `json:"result"`
 }
 
 func verifyPublicTasks(manifest []expectedTask, observed map[string]taskObservation) error {
+	return verifyTaskResults(manifest, observed, false)
+}
+
+func verifyTaskResults(manifest []expectedTask, observed map[string]taskObservation, faultScenario bool) error {
+	maxAttempts := 1
+	if faultScenario {
+		maxAttempts = drillMaxRetry + 1
+	}
 	var problems []error
 	for _, want := range manifest {
 		got, ok := observed[want.ID]
@@ -42,8 +54,11 @@ func verifyPublicTasks(manifest []expectedTask, observed map[string]taskObservat
 		if got.Queue != want.Queue {
 			problems = append(problems, fmt.Errorf("GetTask %s queue=%q want=%q", want.ID, got.Queue, want.Queue))
 		}
-		if got.Status != "completed" || got.Attempts != 1 {
-			problems = append(problems, fmt.Errorf("GetTask %s status=%q attempts=%d want completed/1", want.ID, got.Status, got.Attempts))
+		if got.Status != "completed" || got.Attempts < 1 || got.Attempts > maxAttempts {
+			problems = append(problems, fmt.Errorf("GetTask %s status=%q attempts=%d want completed with attempts in [1,%d]", want.ID, got.Status, got.Attempts, maxAttempts))
+		}
+		if faultScenario && got.MaxRetry != drillMaxRetry {
+			problems = append(problems, fmt.Errorf("GetTask %s max_retry=%d want=%d", want.ID, got.MaxRetry, drillMaxRetry))
 		}
 		if got.Result != want.Result {
 			problems = append(problems, fmt.Errorf("GetTask %s result=%q want=%q", want.ID, got.Result, want.Result))
@@ -184,7 +199,7 @@ func verifyConverged(manifest []expectedTask, state snapshot, scenario string) e
 			}
 		}
 		attempts, err := strconv.Atoi(fields["attempts"])
-		if err != nil || attempts < 1 || attempts > 11 {
+		if err != nil || attempts < 1 || attempts > drillMaxRetry+1 {
 			problems = append(problems, fmt.Errorf("%s attempts invalid: %q", task.ID, fields["attempts"]))
 		} else if scenario == "baseline" && attempts != 1 {
 			problems = append(problems, fmt.Errorf("%s baseline unexpectedly used %d attempts", task.ID, attempts))

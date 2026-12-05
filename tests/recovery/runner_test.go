@@ -130,12 +130,12 @@ func launchWorker(ctx context.Context, config workerConfig, directory string, ev
 	return child, nil
 }
 
-func (w *childWorker) kill() error {
+func (w *childWorker) kill(allowExited bool) error {
 	if !w.stopping.CompareAndSwap(false, true) {
 		return nil
 	}
 	err := w.command.Process.Kill()
-	if errors.Is(err, os.ErrProcessDone) {
+	if allowExited && errors.Is(err, os.ErrProcessDone) {
 		return nil
 	}
 	return err
@@ -225,8 +225,8 @@ func runDrill(t *testing.T, scenarios []string, topology drillTopology) {
 		"platform": runtime.GOOS + "/" + runtime.GOARCH, "redis_image": redisImage,
 		"tasks_per_scenario": tasksPerScenario, "workers": len(topology.WorkerQueues),
 		"concurrency_per_worker": concurrencyPerWorker, "topology": topology,
-		"lease_seconds": 30, "renew_seconds": 6, "reclaim_seconds": 10,
-		"execution_timeout_seconds": 60, "retry_delay_seconds": 15, "max_retry": 10,
+		"lease_seconds": drillLeaseDuration.Seconds(), "renew_seconds": 6, "reclaim_seconds": 10,
+		"execution_timeout_seconds": 60, "retry_delay_seconds": drillRetryDelay.Seconds(), "max_retry": drillMaxRetry,
 		"deadline_seconds": scenarioDeadline.Seconds(), "dial_timeout_seconds": 1, "read_timeout_seconds": 2,
 		"write_timeout_seconds": 2, "pool_timeout_seconds": 2, "pool_size": 32,
 		"max_retries": -1, "context_timeout_enabled": true}
@@ -240,7 +240,7 @@ func runDrill(t *testing.T, scenarios []string, topology drillTopology) {
 	for _, scenario := range scenarios {
 		if !t.Run(scenario, func(t *testing.T) {
 			retained = runScenario(t, network, runID, directory, scenario, topology) || retained
-		}) {
+		}) && len(topology.TaskQueues) == 1 {
 			return // 失败证据独立保留，基线失败时不继续故障演练。
 		}
 	}
@@ -295,9 +295,17 @@ func runScenario(t *testing.T, network, runID, parentDirectory, scenario string,
 	}
 	defer file.Close()
 	events := &journal{file: file}
+	multiQueue := len(topology.TaskQueues) > 1
+	targetWorker := 0
+	if multiQueue {
+		targetWorker = 2
+	}
 	var proxy *networkProxy
-	if scenario != multiQueueBaseline {
-		proxy, err = newProxy(instance.address, events.record)
+	if !multiQueue || scenario == "short-network" || scenario == "long-network" {
+		proxy, err = newProxy(instance.address, func(e event) {
+			e.Worker = targetWorker
+			events.record(e)
+		})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -330,7 +338,7 @@ func runScenario(t *testing.T, network, runID, parentDirectory, scenario string,
 				"reason": "failure-state export unsuccessful; Redis preserved for diagnosis"}
 		}
 		for _, child := range workers {
-			if err := child.kill(); err != nil {
+			if err := child.kill(true); err != nil {
 				report.Problems = append(report.Problems, "process cleanup: "+err.Error())
 			}
 		}
@@ -371,14 +379,14 @@ func runScenario(t *testing.T, network, runID, parentDirectory, scenario string,
 		if report.Confirmed != len(manifest) {
 			report.Problems = append(report.Problems, fmt.Sprintf("submit confirmation count=%d want=%d", report.Confirmed, len(manifest)))
 		}
-		if scenario == multiQueueBaseline {
+		if multiQueue {
 			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 			publicTasks, readErr := readPublicTasks(ctx, instance.client, manifest)
 			cancel()
 			publicErr := saveJSON(filepath.Join(directory, "get-task.json"), publicTasks)
 			routes, routeErr := verifyWorkerRoutes(manifest, processes, history)
 			report.HandlerRoutes = routes
-			for _, err := range []error{readErr, publicErr, verifyPublicTasks(manifest, publicTasks),
+			for _, err := range []error{readErr, publicErr, verifyTaskResults(manifest, publicTasks, scenario != multiQueueBaseline),
 				verifyCleanQueues(manifest, topology.TaskQueues, final), routeErr} {
 				if err != nil {
 					report.Problems = append(report.Problems, err.Error())
@@ -408,7 +416,7 @@ func runScenario(t *testing.T, network, runID, parentDirectory, scenario string,
 	}()
 	for number, queues := range topology.WorkerQueues {
 		address := instance.address
-		if number == 0 && proxy != nil {
+		if number == targetWorker && proxy != nil {
 			address = proxy.Addr()
 		}
 		config := workerConfig{Address: address, Number: number, Queues: queues}
@@ -450,8 +458,14 @@ func runScenario(t *testing.T, network, runID, parentDirectory, scenario string,
 	ticker := time.NewTicker(time.Second)
 	defer ticker.Stop()
 	var fault *faultControl
-	if proxy != nil {
+	if scenario != multiQueueBaseline {
 		fault = &faultControl{Scenario: scenario}
+		if multiQueue {
+			fault.manifest = manifest
+			if scenario != "failures" {
+				fault.TargetQueue, fault.TargetWorker = "email", targetWorker
+			}
+		}
 		report.Evidence["fault"] = fault
 	}
 	for {
@@ -523,8 +537,8 @@ func submitManifest(ctx context.Context, rdb *redis.Client, manifest []expectedT
 		if err != nil {
 			return err
 		}
-		options := []taskq.SubmitOption{taskq.WithSubmitMaxRetry(10), taskq.WithSubmitExecutionTimeout(60 * time.Second),
-			taskq.WithSubmitRetryDelay(15 * time.Second)}
+		options := []taskq.SubmitOption{taskq.WithSubmitMaxRetry(drillMaxRetry), taskq.WithSubmitExecutionTimeout(60 * time.Second),
+			taskq.WithSubmitRetryDelay(drillRetryDelay)}
 		if task.Queue != taskq.DefaultQueue {
 			options = append(options, taskq.WithSubmitQueue(task.Queue))
 		}
@@ -565,7 +579,7 @@ func readPublicTasks(ctx context.Context, rdb *redis.Client, manifest []expected
 			continue
 		}
 		observed[task.ID] = taskObservation{ID: info.TaskID, Queue: info.Queue, Status: info.Status,
-			Attempts: info.Attempts, Result: string(info.Result)}
+			Attempts: info.Attempts, MaxRetry: info.MaxRetry, Result: string(info.Result)}
 	}
 	return observed, errors.Join(problems...)
 }

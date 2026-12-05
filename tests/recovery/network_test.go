@@ -75,6 +75,8 @@ type proxyConnection struct {
 type heldCommand struct {
 	TaskID string `json:"task_id"`
 	Token  string `json:"token"`
+	Queue  string `json:"queue"`
+	Result string `json:"result"`
 	Wire   []byte `json:"wire_base64"`
 	Reply  string `json:"reply,omitempty"`
 }
@@ -87,6 +89,7 @@ type networkProxy struct {
 	mode     string
 	target   string
 	armed    string
+	match    func([]frame) bool
 	resume   chan struct{}
 	held     *heldCommand
 	conns    map[*proxyConnection]bool
@@ -172,9 +175,11 @@ func (p *networkProxy) block(request frame) bool {
 		args := request.parts
 		// 同样是三 key 请求，complete 的业务内容来自 SetResult，Renew 对应位置是租约毫秒。
 		if (args[0].text == "evalsha" || args[0].text == "eval") && args[2].text == "3" &&
-			args[6].text == p.armed && p.mode == "open" && strings.HasPrefix(args[8].text, "{") {
+			args[6].text == p.armed && p.mode == "open" && strings.HasPrefix(args[8].text, "{") &&
+			(p.match == nil || p.match(args)) {
 			p.isolateLocked("blackhole", p.armed)
-			p.held = &heldCommand{TaskID: p.target, Token: args[7].text, Wire: append([]byte(nil), request.raw...)}
+			p.held = &heldCommand{TaskID: p.target, Token: args[7].text, Queue: args[9].text,
+				Result: args[8].text, Wire: append([]byte(nil), request.raw...)}
 			p.emit(event{Kind: "fault_started", TaskID: p.target, Detail: "blackhole at real result request"})
 			p.emit(event{Kind: "old_request_held", TaskID: p.target, Detail: args[7].text})
 			p.armed = ""
@@ -203,10 +208,11 @@ func (p *networkProxy) Isolate(mode, target string) {
 	p.isolateLocked(mode, target)
 }
 
-func (p *networkProxy) ArmLongOutage(target string) {
+func (p *networkProxy) ArmLongOutage(target string, match func([]frame) bool) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	p.armed = target
+	p.match = match
 }
 
 func (p *networkProxy) isolateLocked(mode, target string) {
