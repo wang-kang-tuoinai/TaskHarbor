@@ -28,16 +28,30 @@ const performanceRounds = 5
 const performanceTarget = 4 * time.Second
 const performanceMaxTasks = 16000
 const performanceAuditConcurrency = 16
+const performanceWorkerGrace = 15 * time.Second
+const performanceWorkerDrain = 5 * time.Second
+
+type performanceNetwork struct {
+	name string
+	id   string
+}
+
+type performanceRetainedResources struct {
+	ContainerID string `json:"container_id"`
+	NetworkID   string `json:"network_id"`
+	Reason      string `json:"reason"`
+}
 
 type performanceRound struct {
-	Name               string                 `json:"name"`
-	Group              string                 `json:"group"`
-	Tasks              int                    `json:"tasks"`
-	CorrectCompletions int                    `json:"correct_completions"`
-	HandlerBeforeAck   int                    `json:"handler_starts_before_submit_ack"`
-	HandlerRoutes      map[int]map[string]int `json:"measured_starts_by_worker_and_queue"`
-	Metrics            *performanceMetrics    `json:"metrics,omitempty"`
-	Problems           []string               `json:"problems,omitempty"`
+	Name               string                        `json:"name"`
+	Group              string                        `json:"group"`
+	Tasks              int                           `json:"tasks"`
+	CorrectCompletions int                           `json:"correct_completions"`
+	HandlerBeforeAck   int                           `json:"handler_starts_before_submit_ack"`
+	HandlerRoutes      map[int]map[string]int        `json:"measured_starts_by_worker_and_queue"`
+	Metrics            *performanceMetrics           `json:"metrics,omitempty"`
+	Problems           []string                      `json:"problems,omitempty"`
+	RetainedResources  *performanceRetainedResources `json:"retained_resources,omitempty"`
 }
 
 func (r *performanceRound) addProblem(err error) {
@@ -67,12 +81,19 @@ func TestQueueTopologyPerformance(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Logf("evidence directory %s", directory)
-	network := "taskharbor-" + filepath.Base(directory)
-	if _, err := dockerCommand("network", "create", "--label", "taskharbor.recovery="+filepath.Base(directory), network); err != nil {
+	networkName := "taskharbor-" + filepath.Base(directory)
+	networkID, err := dockerCommand("network", "create", "--label", "taskharbor.recovery="+filepath.Base(directory), networkName)
+	if err != nil {
 		t.Fatal(err)
 	}
+	network := performanceNetwork{name: networkName, id: networkID}
+	keepNetwork := false
 	t.Cleanup(func() {
-		if _, err := dockerCommand("network", "rm", network); err != nil {
+		if keepNetwork {
+			t.Logf("retained diagnostic Docker network %s (%s)", network.name, network.id)
+			return
+		}
+		if _, err := dockerCommand("network", "rm", network.id); err != nil {
 			t.Error(err)
 		}
 	})
@@ -98,8 +119,8 @@ func TestQueueTopologyPerformance(t *testing.T) {
 		"go": runtime.Version(), "platform": runtime.GOOS + "/" + runtime.GOARCH, "logical_cpus": runtime.NumCPU(),
 		"docker": json.RawMessage(docker), "redis_image": redisImage, "redis_arguments": restartRedisArgs,
 		"topologies": topologies, "concurrency_per_worker": concurrencyPerWorker, "submit_concurrency": performanceSubmitters,
-		"worker_pool_size": 32, "submit_pool_size": performanceSubmitters, "observer_pool_size": 1, "audit_concurrency": performanceAuditConcurrency,
-		"lease_ms": drillLeaseDuration.Milliseconds(), "renew_ms": 6000, "reclaim_ms": 10000,
+		"worker_pool_size": drillWorkerPoolSize, "submit_pool_size": performanceSubmitters, "observer_pool_size": 1, "audit_concurrency": performanceAuditConcurrency,
+		"lease_ms": drillLeaseDuration.Milliseconds(), "renew_ms": drillRenewInterval.Milliseconds(), "reclaim_ms": drillReclaimInterval.Milliseconds(),
 		"payload": json.RawMessage(performancePayload), "task_type": performanceTaskType,
 		"warmup_tasks_per_round": performanceWarmup, "calibration_tasks_per_group": performanceCalibration,
 		"measured_rounds_per_group": performanceRounds, "target_ms": performanceTarget.Milliseconds(), "max_tasks_per_round": performanceMaxTasks,
@@ -121,6 +142,7 @@ func TestQueueTopologyPerformance(t *testing.T) {
 			continue
 		}
 		summary.Calibration = append(summary.Calibration, row)
+		keepNetwork = keepNetwork || row.RetainedResources != nil
 		if row.Metrics != nil && len(row.Problems) == 0 {
 			if fastest == 0 || row.Metrics.ElapsedMS < fastest {
 				fastest = row.Metrics.ElapsedMS
@@ -148,6 +170,7 @@ func TestQueueTopologyPerformance(t *testing.T) {
 				continue
 			}
 			summary.Rounds = append(summary.Rounds, result)
+			keepNetwork = keepNetwork || result.RetainedResources != nil
 			if len(result.Problems) != 0 || result.Metrics == nil {
 				summary.InvalidRounds = append(summary.InvalidRounds, name)
 				continue
@@ -162,7 +185,7 @@ func TestQueueTopologyPerformance(t *testing.T) {
 	}
 }
 
-func runPerformanceRound(t *testing.T, root, network, name, group string, count int, topology drillTopology) (performanceRound, bool) {
+func runPerformanceRound(t *testing.T, root string, network performanceNetwork, name, group string, count int, topology drillTopology) (performanceRound, bool) {
 	report := performanceRound{Name: name, Group: group, Tasks: count}
 	var ran bool
 	t.Run(name, func(t *testing.T) {
@@ -174,6 +197,9 @@ func runPerformanceRound(t *testing.T, root, network, name, group string, count 
 		}
 		if err := exercisePerformanceRound(directory, network, count, topology, &report); err != nil {
 			report.Problems = append([]string{err.Error()}, report.Problems...)
+		}
+		if kept := report.RetainedResources; kept != nil {
+			t.Logf("retained diagnostic Redis %s on network %s: %s", kept.ContainerID, kept.NetworkID, kept.Reason)
 		}
 		if err := saveJSON(filepath.Join(directory, "report.json"), report); err != nil {
 			report.addProblem(err)
@@ -197,13 +223,13 @@ func performanceManifest(prefix string, count int, queues []string) []expectedTa
 	return manifest
 }
 
-func exercisePerformanceRound(directory, network string, count int, topology drillTopology, report *performanceRound) error {
+func exercisePerformanceRound(directory string, network performanceNetwork, count int, topology drillTopology, report *performanceRound) error {
 	warmup := performanceManifest("warmup", performanceWarmup, topology.TaskQueues)
 	manifest := performanceManifest("timed", count, topology.TaskQueues)
 	if err := saveJSON(filepath.Join(directory, "manifest.json"), map[string][]expectedTask{"warmup": warmup, "timed": manifest}); err != nil {
 		return err
 	}
-	instance, err := startDockerRedis(network, network+"-"+strings.ToLower(report.Name), restartRedisArgs)
+	instance, err := startDockerRedis(network.name, network.name+"-"+strings.ToLower(report.Name), restartRedisArgs)
 	if instance != nil {
 		defer func() {
 			log, err := dockerCommand("logs", "--timestamps", instance.id)
@@ -212,12 +238,17 @@ func exercisePerformanceRound(directory, network string, count int, topology dri
 			if instance.client != nil {
 				report.addProblem(instance.client.Close())
 			}
-			_, err = dockerCommand("rm", "--force", "--volumes", instance.id)
-			report.addProblem(err)
+			if report.RetainedResources == nil {
+				_, err = dockerCommand("rm", "--force", "--volumes", instance.id)
+				report.addProblem(err)
+			}
 		}()
 	}
 	if err != nil {
 		return err
+	}
+	retainRedis := func(reason string) {
+		report.RetainedResources = &performanceRetainedResources{ContainerID: instance.id, NetworkID: network.id, Reason: reason}
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Minute)
 	defer cancel()
@@ -233,7 +264,7 @@ func exercisePerformanceRound(directory, network string, count int, topology dri
 		config[name] = values[name]
 	}
 	if err := saveJSON(filepath.Join(directory, "redis.json"), map[string]any{
-		"container_id": instance.id, "address": instance.address, "network": network, "version": instance.version, "config": config,
+		"container_id": instance.id, "address": instance.address, "network": network.name, "version": instance.version, "config": config,
 	}); err != nil {
 		return err
 	}
@@ -247,20 +278,30 @@ func exercisePerformanceRound(directory, network string, count int, topology dri
 	var processes []workerProcess
 	var warmTrace, measuredTrace performanceTrace
 	defer func() {
-		stopPerformanceWorkers(workers, report)
-		report.addProblem(events.err)
+		drained := stopPerformanceWorkers(workers, report)
+		if drained {
+			report.addProblem(events.err)
+		}
 		report.addProblem(file.Close())
-		report.addProblem(verifyWorkerDiagnostics(directory, len(workers)))
 		report.addProblem(saveJSON(filepath.Join(directory, "processes.json"), processes))
 		report.addProblem(saveJSON(filepath.Join(directory, "warmup-timing.json"), warmTrace))
 		report.addProblem(saveJSON(filepath.Join(directory, "timing.json"), measuredTrace))
+		// 未排空时可能还有 Worker 写日志或 Redis，不能把这些数据作为最终状态验收。
+		if !drained {
+			retainRedis("worker cleanup did not finish before the final audit")
+			return
+		}
+		report.addProblem(verifyWorkerDiagnostics(directory, len(workers)))
 		if len(measuredTrace.Submissions) == 0 {
 			manifest = nil
 		}
 		if len(warmTrace.Submissions) == 0 {
 			warmup = nil
 		}
-		auditPerformanceRound(ctx, directory, instance.client, warmup, manifest, warmTrace, measuredTrace, processes, events.all(), report)
+		if err := auditPerformanceRound(ctx, directory, instance.client, warmup, manifest, warmTrace, measuredTrace, processes, events.all(), report); err != nil {
+			report.addProblem(err)
+			retainRedis(err.Error())
+		}
 	}()
 	for number, queues := range topology.WorkerQueues {
 		config := workerConfig{Address: instance.address, Number: number, Queues: queues, StartBufferLimit: len(warmup) + len(manifest)}
@@ -306,31 +347,72 @@ func exercisePerformanceRound(directory, network string, count int, topology dri
 	return err
 }
 
-func stopPerformanceWorkers(workers []*childWorker, report *performanceRound) {
-	for _, worker := range workers {
-		worker.stopping.Store(true)
-		report.addProblem(worker.stdin.Close())
-	}
+func stopPerformanceWorkers(workers []*childWorker, report *performanceRound) bool {
 	for i, worker := range workers {
+		worker.stopping.Store(true)
+		if err := worker.stdin.Close(); err != nil && !errors.Is(err, os.ErrClosed) {
+			report.addProblem(fmt.Errorf("worker %d close stdin: %w", i, err))
+		}
+	}
+	// 所有 Worker 共享正常退出和强杀后排空的时限，避免逐个累加等待。
+	grace, cancelGrace := context.WithTimeout(context.Background(), performanceWorkerGrace)
+	defer cancelGrace()
+	var forced []int
+	for i, worker := range workers {
+		if waitPerformanceWorker(grace, worker) {
+			if worker.waitErr != nil {
+				report.addProblem(fmt.Errorf("worker %d exit: %w", i, worker.waitErr))
+			}
+			continue
+		}
+		report.addProblem(fmt.Errorf("worker %d did not flush and exit in %s", i, performanceWorkerGrace))
+		if err := worker.command.Process.Kill(); err != nil && !errors.Is(err, os.ErrProcessDone) {
+			report.addProblem(fmt.Errorf("worker %d kill: %w", i, err))
+		}
+		forced = append(forced, i)
+	}
+	drain, cancelDrain := context.WithTimeout(context.Background(), performanceWorkerDrain)
+	defer cancelDrain()
+	drained := true
+	for _, i := range forced {
+		if !waitPerformanceWorker(drain, workers[i]) {
+			report.addProblem(fmt.Errorf("worker %d cleanup and log drain did not finish in %s", i, performanceWorkerDrain))
+			drained = false
+		}
+	}
+	return drained
+}
+
+func waitPerformanceWorker(ctx context.Context, worker *childWorker) bool {
+	select {
+	case <-worker.done:
+		return true
+	case <-ctx.Done():
+		// 排空与到期同时发生时仍接受已结束的 Worker。
 		select {
 		case <-worker.done:
-			report.addProblem(worker.waitErr)
-		case <-time.After(15 * time.Second):
-			report.addProblem(fmt.Errorf("worker %d did not flush and exit in 15s", i))
-			_ = worker.command.Process.Kill()
-			<-worker.done
+			return true
+		default:
+			return false
 		}
 	}
 }
 
 func auditPerformanceRound(ctx context.Context, directory string, rdb *redis.Client, warmup, manifest []expectedTask,
 	warmTrace, measuredTrace performanceTrace, processes []workerProcess, history []event, report *performanceRound,
-) {
+) error {
 	allTasks := append(warmup, manifest...)
-	state, err := readSnapshot(ctx, rdb, allTasks, threeQueueTopology.TaskQueues...)
-	report.addProblem(err)
-	report.addProblem(saveJSON(filepath.Join(directory, "final-state.json"), state))
-	if err == nil {
+	// 正式批次即使超时，也另留时间导出最终快照。
+	snapshotCtx, cancelSnapshot := context.WithTimeout(context.Background(), 5*time.Second)
+	state, readErr := readSnapshot(snapshotCtx, rdb, allTasks, threeQueueTopology.TaskQueues...)
+	cancelSnapshot()
+	var exportErr error
+	if readErr != nil {
+		exportErr = fmt.Errorf("read final Redis snapshot: %w", readErr)
+	} else {
+		if err := saveJSON(filepath.Join(directory, "final-state.json"), state); err != nil {
+			exportErr = fmt.Errorf("write final Redis snapshot: %w", err)
+		}
 		report.addProblem(verifyCleanQueues(allTasks, threeQueueTopology.TaskQueues, state))
 	}
 	observed, err := readPerformancePublicTasks(ctx, rdb, allTasks)
@@ -345,6 +427,9 @@ func auditPerformanceRound(ctx context.Context, directory string, rdb *redis.Cli
 		}
 		if err := verifyTaskResult(task, got, false); err != nil {
 			report.addProblem(err)
+			continue
+		}
+		if readErr != nil {
 			continue
 		}
 		if result, exists := state.Tasks[task.ID]["result"]; !exists || result != "" {
@@ -374,7 +459,7 @@ func auditPerformanceRound(ctx context.Context, directory string, rdb *redis.Cli
 		report.addProblem(err)
 	}
 	if len(measuredTrace.Polls) == 0 {
-		return
+		return exportErr
 	}
 	report.HandlerRoutes, err = verifyWorkerRoutes(manifest, processes, measuredStarts)
 	report.addProblem(err)
@@ -386,10 +471,11 @@ func auditPerformanceRound(ctx context.Context, directory string, rdb *redis.Cli
 	waitByQueue, beforeAck, err := performanceWaitSamples(manifest, measuredTrace.Submissions, measuredStarts)
 	report.HandlerBeforeAck = beforeAck
 	report.addProblem(err)
-	if err == nil && report.CorrectCompletions == len(manifest) {
+	if err == nil && exportErr == nil && report.CorrectCompletions == len(manifest) {
 		report.Metrics, err = measurePerformance(measuredTrace, waitByQueue)
 		report.addProblem(err)
 	}
+	return exportErr
 }
 
 func readPerformancePublicTasks(ctx context.Context, rdb *redis.Client, manifest []expectedTask) (map[string]taskObservation, error) {

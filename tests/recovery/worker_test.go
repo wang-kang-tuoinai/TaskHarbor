@@ -22,7 +22,10 @@ import (
 
 const workerEnvironment = "TASKHARBOR_DRILL_WORKER"
 const concurrencyPerWorker = 10
+const drillWorkerPoolSize = 32
 const drillLeaseDuration = 30 * time.Second
+const drillRenewInterval = 6 * time.Second
+const drillReclaimInterval = 10 * time.Second
 const drillLongHandlerDuration = 20 * time.Second
 const performanceTaskType = "drill-empty"
 
@@ -73,7 +76,7 @@ func TestRecoveryWorker(t *testing.T) {
 	rdb := redis.NewClient(&redis.Options{
 		Addr: config.Address, MaxRetries: -1, ContextTimeoutEnabled: true, Protocol: 2, DisableIdentity: true,
 		DialTimeout: time.Second, ReadTimeout: 2 * time.Second, WriteTimeout: 2 * time.Second,
-		PoolTimeout: 2 * time.Second, PoolSize: 32,
+		PoolTimeout: 2 * time.Second, PoolSize: drillWorkerPoolSize,
 		Dialer: func(ctx context.Context, network, address string) (net.Conn, error) {
 			conn, err := (&net.Dialer{Timeout: time.Second}).DialContext(ctx, network, address)
 			if err != nil {
@@ -84,7 +87,7 @@ func TestRecoveryWorker(t *testing.T) {
 		},
 	})
 	options := []taskq.Option{taskq.WithConcurrency(concurrencyPerWorker), taskq.WithLeaseDuration(drillLeaseDuration),
-		taskq.WithRenewInterval(6 * time.Second), taskq.WithReclaimInterval(10 * time.Second)}
+		taskq.WithRenewInterval(drillRenewInterval), taskq.WithReclaimInterval(drillReclaimInterval)}
 	if len(config.Queues) != 0 {
 		options = append(options, taskq.WithQueues(config.Queues...))
 	}
