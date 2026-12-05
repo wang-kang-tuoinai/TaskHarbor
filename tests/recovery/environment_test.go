@@ -22,6 +22,10 @@ var redisServerArgs = []string{"redis-server", "--save", "", "--appendonly", "no
 func dockerCommand(args ...string) (string, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
+	return dockerCommandContext(ctx, args...)
+}
+
+func dockerCommandContext(ctx context.Context, args ...string) (string, error) {
 	output, err := exec.CommandContext(ctx, "docker", args...).CombinedOutput()
 	if err != nil {
 		return string(output), fmt.Errorf("docker %s: %w: %s", strings.Join(args, " "), err, output)

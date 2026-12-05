@@ -21,6 +21,7 @@ import (
 const workerEnvironment = "TASKHARBOR_DRILL_WORKER"
 const concurrencyPerWorker = 10
 const drillLeaseDuration = 30 * time.Second
+const drillLongHandlerDuration = 20 * time.Second
 
 type workload struct {
 	Value int  `json:"value"`
@@ -94,7 +95,7 @@ func TestRecoveryWorker(t *testing.T) {
 		emit(event{Kind: "handler_start", TaskID: task.ID, Attempt: task.Attempts, Long: work.Long})
 		duration := time.Second
 		if work.Long {
-			duration = 20 * time.Second
+			duration = drillLongHandlerDuration
 		}
 		timer := time.NewTimer(duration)
 		defer timer.Stop()

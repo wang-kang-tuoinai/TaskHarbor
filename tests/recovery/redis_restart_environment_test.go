@@ -47,7 +47,7 @@ type restartContainerState struct {
 	}
 }
 
-func prepareRestartRedis(t *testing.T, network, name, directory string) *restartContainer {
+func prepareRestartRedis(t *testing.T, network, name, directory string, recordProblem func(error)) *restartContainer {
 	t.Helper()
 	listener, err := net.Listen("tcp4", "127.0.0.1:0")
 	if err != nil {
@@ -60,9 +60,8 @@ func prepareRestartRedis(t *testing.T, network, name, directory string) *restart
 		t.Fatal(err)
 	}
 	t.Cleanup(func() {
-		if _, err := dockerCommand("volume", "rm", volume); err != nil {
-			t.Error(err)
-		}
+		_, err := dockerCommand("volume", "rm", volume)
+		recordProblem(err)
 	})
 	if err := listener.Close(); err != nil {
 		t.Fatal(err)
@@ -76,15 +75,10 @@ func prepareRestartRedis(t *testing.T, network, name, directory string) *restart
 	}
 	t.Cleanup(func() {
 		logs, err := dockerCommand("logs", "--timestamps", id)
-		if err != nil {
-			t.Error(err)
-		}
-		if err := os.WriteFile(filepath.Join(directory, "redis.log"), []byte(logs), 0600); err != nil {
-			t.Error(err)
-		}
-		if _, err := dockerCommand("rm", "--force", id); err != nil {
-			t.Error(err)
-		}
+		recordProblem(err)
+		recordProblem(os.WriteFile(filepath.Join(directory, "redis.log"), []byte(logs), 0600))
+		_, err = dockerCommand("rm", "--force", id)
+		recordProblem(err)
 	})
 	if _, err := dockerCommand("start", id); err != nil {
 		t.Fatal(err)

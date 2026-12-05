@@ -19,28 +19,30 @@ import (
 
 const redisRestartScenario = "redis-restart"
 const restartBaselineCount = 900
+const restartFinalObservationLimit = 30 * time.Second
 
 func TestMultiQueueRedisRestart(t *testing.T) {
 	runDrill(t, []string{redisRestartScenario}, threeQueueTopology)
 }
 
 type restartOutage struct {
-	InitialContainer   restartContainerState `json:"initial_container"`
-	KilledContainer    restartContainerState `json:"killed_container"`
-	RestartedContainer restartContainerState `json:"restarted_container"`
-	InitialRedis       restartRedisInfo      `json:"initial_redis"`
-	RestartedRedis     restartRedisInfo      `json:"restarted_redis"`
-	InFlightSubmit     restartWindowHit      `json:"in_flight_submit"`
-	LongHandler        event                 `json:"long_handler_at_kill"`
-	OldPingOKAt        time.Time             `json:"old_connection_ping_ok_at"`
-	OldPingError       string                `json:"old_connection_error"`
-	FreshPingError     string                `json:"fresh_connection_error"`
-	KillRequestedAt    time.Time             `json:"kill_requested_at"`
-	KillConfirmedAt    time.Time             `json:"kill_confirmed_at"`
-	StartRequestedAt   time.Time             `json:"start_requested_at"`
-	RecoveredAt        time.Time             `json:"first_recovered_ping_at"`
-	StoppedMillis      int64                 `json:"kill_confirmed_to_start_requested_ms"`
-	OutageMillis       int64                 `json:"kill_confirmed_to_first_recovered_ping_ms"`
+	InitialContainer    restartContainerState `json:"initial_container"`
+	KilledContainer     restartContainerState `json:"killed_container"`
+	RestartedContainer  restartContainerState `json:"restarted_container"`
+	InitialRedis        restartRedisInfo      `json:"initial_redis"`
+	RestartedRedis      restartRedisInfo      `json:"restarted_redis"`
+	InFlightSubmit      restartWindowHit      `json:"in_flight_submit"`
+	LongHandler         event                 `json:"long_handler_at_kill"`
+	OldPingOKAt         time.Time             `json:"old_connection_ping_ok_at"`
+	OldPingError        string                `json:"old_connection_error"`
+	FreshPingError      string                `json:"fresh_connection_error"`
+	KillRequestedAt     time.Time             `json:"kill_requested_at"`
+	KillConfirmedAt     time.Time             `json:"kill_confirmed_at"`
+	StartRequestedAt    time.Time             `json:"start_requested_at"`
+	RecoveredAt         time.Time             `json:"first_recovered_ping_at"`
+	StoppedMillis       int64                 `json:"kill_confirmed_to_start_requested_ms"`
+	OutageMillis        int64                 `json:"kill_confirmed_to_first_recovered_ping_ms"`
+	DockerStoppedMillis *int64                `json:"container_finished_to_start_requested_ms,omitempty"`
 }
 
 type redisRestartReport struct {
@@ -68,6 +70,26 @@ func (report *redisRestartReport) addProblem(err error) {
 	}
 }
 
+func (report *redisRestartReport) checkWorkerJournal(manifest []expectedTask, processes []workerProcess, history []event) {
+	for _, e := range history {
+		if e.Kind == "fatal" || e.Kind == "unexpected_worker_exit" {
+			report.Fatal = append(report.Fatal, e)
+		}
+	}
+	if len(report.Fatal) > 0 {
+		report.addProblem(errors.New("unexpected worker fatal error or process exit"))
+	}
+	if !report.Outage.KillConfirmedAt.IsZero() &&
+		!restartHandlerStillRunning(history, report.Outage.LongHandler, report.Outage.KillConfirmedAt) {
+		report.addProblem(fmt.Errorf("long task %s was not observed in flight through SIGKILL", report.Outage.LongHandler.TaskID))
+	}
+	if !report.Outage.RecoveredAt.IsZero() {
+		routes, err := verifyWorkerRoutes(manifest, processes, history)
+		report.HandlerStarts = routes
+		report.addProblem(err)
+	}
+}
+
 func runRedisRestart(t *testing.T, network, runID, root string, topology drillTopology) {
 	t.Helper()
 	directory := filepath.Join(root, redisRestartScenario)
@@ -82,13 +104,34 @@ func runRedisRestart(t *testing.T, network, runID, root string, topology drillTo
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer file.Close()
 	events := &journal{file: file}
 	report := redisRestartReport{Scenario: redisRestartScenario, BaselineCount: restartBaselineCount,
 		WindowCount: len(manifest) - restartBaselineCount, Started: time.Now().UTC()}
 	var workers []*childWorker
 	var processes []workerProcess
 	var probes []expectedTask
+	// Redis 容器和卷稍后注册清理，按逆序执行后才能确定报告结论。
+	t.Cleanup(func() {
+		report.addProblem(verifyWorkerDiagnostics(directory, len(workers)))
+		report.addProblem(saveJSON(filepath.Join(directory, "processes.json"), processes))
+		report.checkWorkerJournal(append(manifest, probes...), processes, events.all())
+		events.mu.Lock()
+		report.addProblem(events.err)
+		report.addProblem(file.Close())
+		events.mu.Unlock()
+		report.Finished = time.Now().UTC()
+		report.Passed = !t.Failed() && len(report.Problems) == 0
+		if err := saveJSON(filepath.Join(directory, "report.json"), report); err != nil {
+			t.Error(err)
+		}
+		if !report.Passed {
+			t.Errorf("Redis restart drill failed, see %s/report.json", directory)
+		} else {
+			t.Logf("Redis restart outage=%dms first=%v probes=%d, see %s/report.json",
+				report.Outage.OutageMillis, report.FirstCounts, report.Probes.Submitted, directory)
+		}
+	})
+	instance := prepareRestartRedis(t, network, "taskharbor-"+runID+"-"+redisRestartScenario, directory, report.addProblem)
 	processContext, stopProcesses := context.WithCancel(context.Background())
 	defer stopProcesses()
 	defer func() {
@@ -106,38 +149,7 @@ func runRedisRestart(t *testing.T, network, runID, root string, topology drillTo
 				report.addProblem(errors.New("worker cleanup did not finish"))
 			}
 		}
-		report.addProblem(verifyWorkerDiagnostics(directory, len(workers)))
-		report.addProblem(saveJSON(filepath.Join(directory, "processes.json"), processes))
-		history := events.all()
-		for _, e := range history {
-			if e.Kind == "fatal" || e.Kind == "unexpected_worker_exit" {
-				report.Fatal = append(report.Fatal, e)
-			}
-		}
-		if len(report.Fatal) > 0 {
-			report.addProblem(errors.New("unexpected worker fatal error or process exit"))
-		}
-		if !report.Outage.RecoveredAt.IsZero() {
-			routes, err := verifyWorkerRoutes(append(manifest, probes...), processes, history)
-			report.HandlerStarts = routes
-			report.addProblem(err)
-		}
-		events.mu.Lock()
-		report.addProblem(events.err)
-		events.mu.Unlock()
-		report.Finished = time.Now().UTC()
-		report.Passed = !t.Failed() && len(report.Problems) == 0
-		if err := saveJSON(filepath.Join(directory, "report.json"), report); err != nil {
-			t.Error(err)
-		}
-		if !report.Passed {
-			t.Errorf("Redis restart drill failed, see %s/report.json", directory)
-		} else {
-			t.Logf("Redis restart outage=%dms first=%v probes=%d, see %s/report.json",
-				report.Outage.OutageMillis, report.FirstCounts, report.Probes.Submitted, directory)
-		}
 	}()
-	instance := prepareRestartRedis(t, network, "taskharbor-"+runID+"-"+redisRestartScenario, directory)
 	ctx, cancel := context.WithTimeout(context.Background(), scenarioDeadline)
 	defer cancel()
 	if _, err := waitRestartRedis(ctx, instance.address); err != nil {
@@ -236,15 +248,12 @@ func exerciseRedisRestart(ctx context.Context, runID, directory string, topology
 			requested := time.Now()
 			report.Outage.KillRequestedAt = requested.UTC()
 			events.record(event{At: requested.UTC(), Kind: "redis_sigkill_requested", Worker: long.Worker, PID: long.PID, TaskID: long.TaskID})
-			if _, err := dockerCommand("kill", "--signal=KILL", instance.id); err != nil {
+			if _, err := dockerCommandContext(windowCtx, "kill", "--signal=KILL", instance.id); err != nil {
 				return err
 			}
 			finished := time.Now()
 			report.Outage.KillConfirmedAt = finished
 			events.record(event{At: finished.UTC(), Kind: "redis_sigkill_confirmed", Worker: -1, TaskID: request.TaskID})
-			if !restartHandlerStillRunning(events.all(), long, finished) {
-				report.addProblem(fmt.Errorf("long task %s was not observed in flight through SIGKILL", long.TaskID))
-			}
 			return nil
 		})
 	cancelWindow()
@@ -294,31 +303,36 @@ func exerciseRedisRestart(ctx context.Context, runID, directory string, topology
 		}
 	}
 	// 首次证据已保存，整个演练仍不会补交这 1000 个 ID。
-	convergeErr := waitRestartCompletion(ctx, recovered, present, topology.TaskQueues, events)
-	finalCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	// 留出终态导出和探针预算，避免积压任务阻止独立测量队列恢复。
+	deadline, _ := ctx.Deadline()
+	convergeCtx, cancel := context.WithDeadline(ctx, deadline.Add(-restartFinalObservationLimit-restartProbeTimeLimit-restartProbeAuditLimit))
+	convergeErr := waitRestartCompletion(convergeCtx, recovered, present, topology.TaskQueues, events)
+	cancel()
+	finalCtx, cancel := context.WithTimeout(ctx, restartFinalObservationLimit)
 	final, state, finalErr := saveRestartObservation(finalCtx, directory, "final", recovered, reader, manifest, topology.TaskQueues, classes)
 	cancel()
-	if finalErr != nil {
-		return nil, errors.Join(convergeErr, finalErr)
-	}
-	report.FinalCounts = final.Counts
-	report.Problems = append(report.Problems, final.Problems...)
-	report.Attempts = make(map[restartSubmission]map[int]int)
-	for i, row := range final.Rows {
-		if first.Rows[i].Present != row.Present {
-			report.addProblem(fmt.Errorf("%s changed existence after the first observation", row.ID))
-		}
-		if attempts, err := strconv.Atoi(state.Tasks[row.ID]["attempts"]); err == nil {
-			if report.Attempts[row.Submission] == nil {
-				report.Attempts[row.Submission] = make(map[int]int)
+	if finalErr == nil {
+		report.FinalCounts = final.Counts
+		report.Problems = append(report.Problems, final.Problems...)
+		report.Attempts = make(map[restartSubmission]map[int]int)
+		for i, row := range final.Rows {
+			if first.Rows[i].Present != row.Present {
+				report.addProblem(fmt.Errorf("%s changed existence after the first observation", row.ID))
 			}
-			report.Attempts[row.Submission][attempts]++
+			if attempts, err := strconv.Atoi(state.Tasks[row.ID]["attempts"]); err == nil {
+				if report.Attempts[row.Submission] == nil {
+					report.Attempts[row.Submission] = make(map[int]int)
+				}
+				report.Attempts[row.Submission][attempts]++
+			}
 		}
 	}
-	if convergeErr != nil {
-		return nil, convergeErr
+	var unfinishedBaseline []expectedTask
+	if convergeErr != nil || finalErr != nil {
+		unfinishedBaseline = manifest
 	}
-	return runRestartProbes(ctx, runID, directory, topology.TaskQueues, processes, recovered, reader, events, &report.Probes)
+	probes, probeErr := runRestartProbes(ctx, runID, directory, topology.TaskQueues, processes, unfinishedBaseline, recovered, reader, events, &report.Probes)
+	return probes, errors.Join(convergeErr, finalErr, probeErr)
 }
 
 func submitNewRestartTask(ctx context.Context, client *taskq.Client, task expectedTask) error {
@@ -348,7 +362,7 @@ func waitRestartLongHandler(ctx context.Context, client *taskq.Client, baseline 
 		now := time.Now()
 		for i := len(history) - 1; i >= 0; i-- {
 			e := history[i]
-			// 为实际 docker kill 留出余量，并在命令返回时再次核对事件。
+			// 为实际 docker kill 留出余量，待 Worker 日志排空后再核对结束事件。
 			if e.Kind != "handler_start" || !e.Long || !longIDs[e.TaskID] || now.Sub(e.At) > 10*time.Second ||
 				e.Worker < 0 || e.Worker >= len(processes) || e.PID != processes[e.Worker].PID ||
 				!restartHandlerStillRunning(history[i:], e, now) {
@@ -371,7 +385,7 @@ func waitRestartLongHandler(ctx context.Context, client *taskq.Client, baseline 
 }
 
 func restartHandlerStillRunning(history []event, start event, now time.Time) bool {
-	if now.Before(start.At) || now.Sub(start.At) >= 20*time.Second {
+	if now.Before(start.At) || now.Sub(start.At) >= drillLongHandlerDuration {
 		return false
 	}
 	for _, e := range history {
@@ -403,8 +417,11 @@ func recoverKilledRedis(ctx context.Context, instance *restartContainer, old net
 	var err error
 	outage.KilledContainer, err = instance.inspect()
 	report.addProblem(err)
-	if outage.KilledContainer.State.Running || outage.KilledContainer.State.ExitCode != 137 {
-		report.addProblem(fmt.Errorf("container after SIGKILL: %+v", outage.KilledContainer.State))
+	if err == nil {
+		state := outage.KilledContainer.State
+		if state.Running || state.ExitCode != 137 || state.FinishedAt.IsZero() {
+			report.addProblem(fmt.Errorf("container after SIGKILL: %+v", state))
+		}
 	}
 	delay := time.NewTimer(time.Until(outage.KillConfirmedAt.Add(restartDownDelay)))
 	defer delay.Stop()
@@ -415,6 +432,10 @@ func recoverKilledRedis(ctx context.Context, instance *restartContainer, old net
 	}
 	requested := time.Now()
 	outage.StartRequestedAt, outage.StoppedMillis = requested.UTC(), requested.Sub(outage.KillConfirmedAt).Milliseconds()
+	if err == nil && !outage.KilledContainer.State.FinishedAt.IsZero() {
+		stopped := requested.Sub(outage.KilledContainer.State.FinishedAt).Milliseconds()
+		outage.DockerStoppedMillis = &stopped
+	}
 	events.record(event{At: requested.UTC(), Kind: "redis_same_container_restart_requested", Worker: -1})
 	if _, err := dockerCommand("start", instance.id); err != nil {
 		return err

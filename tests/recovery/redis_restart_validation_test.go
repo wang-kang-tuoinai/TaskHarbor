@@ -173,17 +173,18 @@ func (row *restartStateRow) check(fields map[string]string, memberships map[inde
 	} else if row.Present != (public.Task != nil) || !row.Present && !public.Missing {
 		row.Problems = append(row.Problems, "GetTask and read-only snapshot disagree on task existence")
 	} else if public.Task != nil {
-		if public.Task.ID != task.ID || public.Task.Queue != task.Queue {
-			row.Problems = append(row.Problems, fmt.Sprintf("GetTask ID=%q queue=%q", public.Task.ID, public.Task.Queue))
+		var err error
+		if terminal || public.Task.Status == "completed" {
+			err = verifyTaskResult(task, *public.Task, true)
+		} else {
+			err = verifyTaskIdentity(task, *public.Task)
 		}
-		if terminal {
-			if err := verifyTaskResults([]expectedTask{task}, map[string]taskObservation{task.ID: *public.Task}, true); err != nil {
-				row.Problems = append(row.Problems, err.Error())
-			}
-			if row.Status != "completed" {
-				row.Problems = append(row.Problems, fmt.Sprintf("terminal snapshot status=%q, want completed", row.Status))
-			}
+		if err != nil {
+			row.Problems = append(row.Problems, err.Error())
 		}
+	}
+	if terminal && row.Present && row.Status != "completed" {
+		row.Problems = append(row.Problems, fmt.Sprintf("terminal snapshot status=%q, want completed", row.Status))
 	}
 	for where, count := range memberships {
 		if where.queue != task.Queue || !slices.Contains(expected, where.index) {
